@@ -117,6 +117,16 @@ void testColorMatrixAssistedVsPureAnalog() {
     check(std::fabs(r - g) < 0.02f && std::fabs(g - b) < 0.02f && std::fabs(g - 1.0f) < 0.05f,
           "Assisted mode maps AsShotNeutral cleanly to neutral ACEScg (1,1,1)");
 
+    // Tint shift [-1.0, +1.0] must produce a clear green (-1) vs magenta (+1) shift in ACEScg
+    const auto tintMag = agx::computeCameraToAcescg(synth.meta, true, 5500.f, 0.f, +1.0f);
+    const auto tintGrn = agx::computeCameraToAcescg(synth.meta, true, 5500.f, 0.f, -1.0f);
+    const float gMag = tintMag.cameraToAcescg[3] * n[0] + tintMag.cameraToAcescg[4] * n[1] + tintMag.cameraToAcescg[5] * n[2];
+    const float rMag = tintMag.cameraToAcescg[0] * n[0] + tintMag.cameraToAcescg[1] * n[1] + tintMag.cameraToAcescg[2] * n[2];
+    const float gGrn = tintGrn.cameraToAcescg[3] * n[0] + tintGrn.cameraToAcescg[4] * n[1] + tintGrn.cameraToAcescg[5] * n[2];
+    const float rGrn = tintGrn.cameraToAcescg[0] * n[0] + tintGrn.cameraToAcescg[1] * n[1] + tintGrn.cameraToAcescg[2] * n[2];
+    check((rMag / std::max(gMag, 1e-4f)) > (rGrn / std::max(gGrn, 1e-4f)) + 0.15f,
+          "Assisted tintShift +1.0 vs -1.0 produces measurable magenta vs green shift");
+
     // Pure Analog mode: Tungsten stock (3200K) vs Daylight stock (5500K) on same camera input
     const auto analogDaylight = agx::computeCameraToAcescg(synth.meta, false, 5500.f, 0.f, 0.f);
     const auto analogTungsten = agx::computeCameraToAcescg(synth.meta, false, 3200.f, 0.f, 0.f);

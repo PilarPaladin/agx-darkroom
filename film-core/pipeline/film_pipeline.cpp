@@ -1339,6 +1339,11 @@ FrameOutput FilmPipeline::render(
     FrameOutput out{};
     out.target = params.outputTarget;
 
+    if (impl_->scheduler.shouldYieldBackground(priority)) {
+        out.telemetry.cancelled = true;
+        return out;
+    }
+
     std::lock_guard<std::mutex> lock(impl_->stateMutex);
     out.telemetry.gpuName = impl_->gpuName;
 
@@ -1352,6 +1357,14 @@ FrameOutput FilmPipeline::render(
     }
 
     impl_->cancelRequested.store(false, std::memory_order_release);
+    if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
+        out.telemetry.cancelled = true;
+        return out;
+    }
+    const auto isCancelledOrYielded = [&]() {
+        return impl_->cancelRequested.load(std::memory_order_acquire) ||
+               impl_->scheduler.shouldYieldBackground(priority);
+    };
     const auto totalStart = std::chrono::steady_clock::now();
 
     const uint32_t fullW = impl_->activeMeta.width;
@@ -1410,7 +1423,7 @@ FrameOutput FilmPipeline::render(
         }
         if (!impl_->runPass1(params.wbMode, stockNativeK, params.tempShiftK, params.tintShift,
                              priority, out.telemetry.pass1Ms, &out.error)) {
-            out.telemetry.cancelled = impl_->cancelRequested.load(std::memory_order_acquire);
+            out.telemetry.cancelled = isCancelledOrYielded();
             return out;
         }
     }
@@ -1463,7 +1476,7 @@ FrameOutput FilmPipeline::render(
                 },
                 downsampleMs,
                 &out.error)) {
-            out.telemetry.cancelled = impl_->cancelRequested.load(std::memory_order_acquire);
+            out.telemetry.cancelled = isCancelledOrYielded();
             return out;
         }
         out.telemetry.pass1Ms += downsampleMs;
@@ -1533,7 +1546,7 @@ FrameOutput FilmPipeline::render(
                 },
                 out.telemetry.pass2Ms,
                 &out.error)) {
-            out.telemetry.cancelled = impl_->cancelRequested.load(std::memory_order_acquire);
+            out.telemetry.cancelled = isCancelledOrYielded();
             return out;
         }
     }
@@ -1620,7 +1633,7 @@ FrameOutput FilmPipeline::render(
                 },
                 out.telemetry.pass3Ms,
                 &out.error)) {
-            out.telemetry.cancelled = impl_->cancelRequested.load(std::memory_order_acquire);
+            out.telemetry.cancelled = isCancelledOrYielded();
             return out;
         }
         out.telemetry.tilesCompleted = 1u;
@@ -1673,7 +1686,7 @@ FrameOutput FilmPipeline::render(
                 },
                 pass4Ms,
                 &out.error)) {
-            out.telemetry.cancelled = impl_->cancelRequested.load(std::memory_order_acquire);
+            out.telemetry.cancelled = isCancelledOrYielded();
             return out;
         }
         out.telemetry.pass4Ms += pass4Ms;

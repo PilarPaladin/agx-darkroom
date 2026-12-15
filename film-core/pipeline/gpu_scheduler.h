@@ -17,9 +17,10 @@ public:
 
     void setForegroundActive(bool active);
     bool isForegroundActive() const;
+    bool shouldYieldBackground(GpuPriority priority) const;
 
-    // Called between passes/tiles to pause background jobs while Darkroom is foreground.
-    // Returns false if cancelled while waiting.
+    // Called between passes/tiles to yield background jobs immediately while Darkroom is foreground.
+    // Returns false if cancelled or yielded to foreground (never blocks indefinitely under caller locks).
     bool yieldIfNeeded(GpuPriority priority, const std::atomic<bool>& cancelled);
 
     // Acquires exclusive Vulkan queue access with priority preference for foreground work.

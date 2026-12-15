@@ -432,16 +432,15 @@ ColorTransformResult computeCameraToAcescg(const DngMetadata& meta,
     Vec3 activeNeutral = asShotNeutral;
 
     if (assistedMode) {
-        // Interpret tintShift smoothly: if in typical UI range [-100, +100], map 100 -> 0.03 Duv;
-        // if already small (e.g. [-1, +1]), still behaves well when scaled consistently.
-        // Scale: 1.0 unit = 0.0003 Duv when |tintShift| > 1.0, or direct 0.03 * tintShift in [-1, 1]?
-        // Actually, standardizing on tintShift in [-100, +100] (or [-50, +50]) -> duv = tintShift * 0.0004
-        // gives 0.02 Duv at +50 and 0.04 Duv at +100, while small [-1, +1] gives subtle shift.
-        // Wait: let's check UI slider convention: tintShift in [-100, +100] -> duv = tintShift * 0.00035.
+        // Darkroom UI sends tintShift in [-1.0, +1.0] (mapped to [-0.035, +0.035] Duv);
+        // also support [-100, +100] CLI values smoothly by scaling values > 1.5 by 0.00035.
         const bool hasUserShift = (std::fabs(tempShiftKelvin) > 1e-3f) || (std::fabs(tintShift) > 1e-4f);
         if (hasUserShift && hasAnyCm) {
             evalKelvin = std::clamp(sceneKelvin + static_cast<double>(tempShiftKelvin), 1800.0, 25000.0);
-            const double targetDuv = std::clamp(sceneDuv + static_cast<double>(tintShift) * 0.00035, -0.05, 0.05);
+            const double duvDelta = (std::fabs(tintShift) <= 1.5f)
+                ? (static_cast<double>(tintShift) * 0.035)
+                : (static_cast<double>(tintShift) * 0.00035);
+            const double targetDuv = std::clamp(sceneDuv + duvDelta, -0.05, 0.05);
             const auto [tx, ty] = cctTintToXy(evalKelvin, targetDuv);
             const Vec3 targetXyz = xyToXyz(tx, ty);
             const Mat3 xyzToCam = mulMat3(getInterpolatedCC(evalKelvin), getInterpolatedCM(evalKelvin));

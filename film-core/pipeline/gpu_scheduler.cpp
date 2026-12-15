@@ -15,6 +15,14 @@ bool GpuScheduler::isForegroundActive() const {
     return foregroundActive_;
 }
 
+bool GpuScheduler::shouldYieldBackground(GpuPriority priority) const {
+    if (priority != GpuPriority::BACKGROUND_AUTODEVELOP) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return foregroundActive_ || foregroundWaiters_ > 0;
+}
+
 bool GpuScheduler::yieldIfNeeded(GpuPriority priority, const std::atomic<bool>& cancelled) {
     if (cancelled.load(std::memory_order_acquire)) {
         return false;
@@ -23,12 +31,10 @@ bool GpuScheduler::yieldIfNeeded(GpuPriority priority, const std::atomic<bool>& 
         return true;
     }
 
-    std::unique_lock<std::mutex> lock(mutex_);
-    cv_.wait(lock, [&]() {
-        return cancelled.load(std::memory_order_acquire) ||
-               (!foregroundActive_ && foregroundWaiters_ == 0);
-    });
-    return !cancelled.load(std::memory_order_acquire);
+    // Abort/yield background work immediately when Darkroom is foreground so any
+    // caller-held state mutex is released without deadlocking foreground renders.
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !foregroundActive_ && foregroundWaiters_ == 0;
 }
 
 bool GpuScheduler::acquireQueue(GpuPriority priority, const std::atomic<bool>& cancelled) {
@@ -47,12 +53,13 @@ bool GpuScheduler::acquireQueue(GpuPriority priority, const std::atomic<bool>& c
         return true;
     }
 
-    // Background Auto-Develop: wait until queue is free AND foreground Darkroom is idle
+    // Background Auto-Develop: yield immediately if foreground is active/waiting;
+    // otherwise wait only for an in-flight queue slice to finish.
     cv_.wait(lock, [&]() {
         return cancelled.load(std::memory_order_acquire) ||
-               (!queueBusy_ && !foregroundActive_ && foregroundWaiters_ == 0);
+               foregroundActive_ || foregroundWaiters_ > 0 || !queueBusy_;
     });
-    if (cancelled.load(std::memory_order_acquire)) {
+    if (cancelled.load(std::memory_order_acquire) || foregroundActive_ || foregroundWaiters_ > 0) {
         return false;
     }
     queueBusy_ = true;
