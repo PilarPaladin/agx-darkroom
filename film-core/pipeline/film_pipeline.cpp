@@ -1047,8 +1047,28 @@ bool FilmPipeline::initialize(std::string* err) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &queuePriority;
 
+    VkPhysicalDeviceProperties chosenProps{};
+    impl_->vk.vkGetPhysicalDeviceProperties(impl_->physicalDevice, &chosenProps);
+
+    VkPhysicalDeviceVulkan13Features vk13Features{};
+    vk13Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    bool enableMaintenance4 = false;
+    if (chosenProps.apiVersion >= VK_API_VERSION_1_3 && impl_->vk.vkGetPhysicalDeviceFeatures2) {
+        VkPhysicalDeviceVulkan13Features queried13{};
+        queried13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        VkPhysicalDeviceFeatures2 queried2{};
+        queried2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        queried2.pNext = &queried13;
+        impl_->vk.vkGetPhysicalDeviceFeatures2(impl_->physicalDevice, &queried2);
+        if (queried13.maintenance4 == VK_TRUE) {
+            vk13Features.maintenance4 = VK_TRUE;
+            enableMaintenance4 = true;
+        }
+    }
+
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = enableMaintenance4 ? &vk13Features : nullptr;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
 

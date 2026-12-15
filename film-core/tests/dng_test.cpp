@@ -156,6 +156,16 @@ void testColorMatrixAssistedVsPureAnalog() {
     const float bf = MF[6] * n[0] + MF[7] * n[1] + MF[8] * n[2];
     check(std::fabs(rf - gf) < 0.02f && std::fabs(gf - bf) < 0.02f && std::fabs(gf - 1.0f) < 0.05f,
           "Fallback inv(CC*CM)+Bradford maps AsShotNeutral to neutral ACEScg (1,1,1)");
+
+    // BaselineExposure (+3.0 EV on Galaxy S23+ Expert RAW) must scale cameraToAcescg by 8x
+    agx::DngMetadata s23Ev = synth.meta;
+    s23Ev.baselineExposure = 3.0f;
+    const auto boosted = agx::computeCameraToAcescg(s23Ev, true, 5500.f, 0.f, 0.f);
+    const float gBoost = boosted.cameraToAcescg[3] * n[0] +
+                         boosted.cameraToAcescg[4] * n[1] +
+                         boosted.cameraToAcescg[5] * n[2];
+    check(std::fabs(gBoost - g * 8.0f) < 0.05f,
+          "BaselineExposure +3.0 EV scales cameraToAcescg gain by exact 8x");
 }
 
 void testRealDngIfProvided(int argc, char** argv) {
@@ -173,6 +183,7 @@ void testRealDngIfProvided(int argc, char** argv) {
                   << " comp=" << m.compression
                   << " photo=" << m.photometric
                   << " orient=" << m.orientation
+                  << " baselineEV=" << m.baselineExposure
                   << " gainMaps=" << m.opcodeList2GainMaps.size()
                   << " model=" << m.model << "\n";
         const size_t expected = static_cast<size_t>(m.width) * m.height * m.samplesPerPixel;

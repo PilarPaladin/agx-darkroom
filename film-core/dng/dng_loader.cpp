@@ -256,6 +256,9 @@ struct ParsedIfd {
     bool hasAsShotNeutral = false;
     std::array<float, 3> asShotNeutral{1.f, 1.f, 1.f};
 
+    bool hasBaselineExposure = false;
+    float baselineExposure = 0.f;
+
     bool hasCalibIllum1 = false;
     uint32_t calibIllum1 = 21;
     bool hasCalibIllum2 = false;
@@ -512,6 +515,14 @@ void parseIfdRecursive(const TiffReader& r,
                         static_cast<float>(vals[2])
                     };
                     ifd.hasAsShotNeutral = true;
+                }
+                break;
+            }
+            case 50730: { // BaselineExposure (SRATIONAL, EV)
+                auto vals = readNumericArray(r, e, 1);
+                if (!vals.empty() && std::isfinite(vals[0])) {
+                    ifd.baselineExposure = static_cast<float>(vals[0]);
+                    ifd.hasBaselineExposure = true;
                 }
                 break;
             }
@@ -1038,6 +1049,9 @@ DngLoadResult loadDngFromMemory(const uint8_t* data, size_t size) {
     pickFromRawOrIfd0([](const ParsedIfd& x) { return x.asShotNeutral; },
                       [](const ParsedIfd& x) { return x.hasAsShotNeutral; },
                       meta.asShotNeutral, dummy);
+    pickFromRawOrIfd0([](const ParsedIfd& x) { return x.baselineExposure; },
+                      [](const ParsedIfd& x) { return x.hasBaselineExposure; },
+                      meta.baselineExposure, dummy);
     pickFromRawOrIfd0([](const ParsedIfd& x) { return x.calibIllum1; },
                       [](const ParsedIfd& x) { return x.hasCalibIllum1; },
                       meta.calibrationIlluminant1, dummy);

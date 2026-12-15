@@ -89,6 +89,7 @@ struct DngMetadata {
     uint32_t iso = 0;
     float fNumber = 0.f;
     float focalLengthMm = 0.f;
+    float baselineExposure = 0.f; // DNG tag 50730 (0xC62A) BaselineExposure in EV
 };
 
 struct RawImage {

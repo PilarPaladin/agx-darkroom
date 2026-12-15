@@ -84,6 +84,10 @@ bool VkDispatch::loadGlobal(std::string* err) {
 }
 
 bool VkDispatch::loadInstance(VkInstance instance, std::string* err) {
+    // Optional Vulkan 1.1+ symbol for querying Vulkan 1.3 feature structs (e.g. maintenance4)
+    vkGetPhysicalDeviceFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
+
     return loadInstanceSym(*this, instance, "vkDestroyInstance", vkDestroyInstance, err) &&
            loadInstanceSym(*this, instance, "vkEnumeratePhysicalDevices", vkEnumeratePhysicalDevices, err) &&
            loadInstanceSym(*this, instance, "vkGetPhysicalDeviceProperties", vkGetPhysicalDeviceProperties, err) &&

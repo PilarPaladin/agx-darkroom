@@ -41,7 +41,8 @@ float simulateLayerMcFraction(
     ivec2 baseCell,
     float cellPitchPx,
     uint layerIdx,
-    bool isMono
+    bool isMono,
+    bool isSlide
 ) {
     int crystalsPerCell = clamp(int(round(stock.mcCrystalParams.x)), 1, 16);
     float logRMean = stock.mcCrystalParams.y;
@@ -101,8 +102,13 @@ float simulateLayerMcFraction(
                 float lambda = eLayer * sensitivity * captureArea;
                 uint photons = samplePoisson(lambda, rng);
 
-                // 4-photon latent image formation threshold
-                if (float(photons) >= latentThresh) {
+                // Negative (C-41/B&W): exposed crystals (photons >= 4) form dye.
+                // Slide positive (E-6 reversal): unexposed crystals (photons < 4) form positive dye.
+                bool formsDye = isSlide
+                    ? (float(photons) < latentThresh)
+                    : (float(photons) >= latentThresh);
+
+                if (formsDye) {
                     // Normalized 2D Gaussian overlapping dye cloud (integrates to 1.0 over R^2)
                     float gauss = (0.15915494 / sigma2) * exp(-0.5 * dist2 / sigma2);
                     accum += gauss * invCrystals;
@@ -132,15 +138,15 @@ void main() {
     bool isMono = stock.stockMeta.y > 0.5;
     bool isSlide = stock.stockMeta.z > 0.5;
 
-    vec3 devFrac;
+    vec3 dyeFrac;
     if (isMono) {
-        float fMono = simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 0u, true);
-        devFrac = vec3(fMono);
+        float fMono = simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 0u, true, isSlide);
+        dyeFrac = vec3(fMono);
     } else {
-        devFrac = vec3(
-            simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 0u, false),
-            simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 1u, false),
-            simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 2u, false)
+        dyeFrac = vec3(
+            simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 0u, false, isSlide),
+            simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 1u, false, isSlide),
+            simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 2u, false, isSlide)
         );
     }
 
@@ -151,12 +157,10 @@ void main() {
         vec3 refDensity = evalHybridDensityDeterministic(centerExp, stock);
         vec3 dSpan = max(stock.hdDMax.rgb - stock.hdDMin.rgb, vec3(0.1));
         vec3 refResp = clamp((refDensity - stock.hdDMin.rgb) / dSpan, vec3(0.0), vec3(1.0));
-        vec3 refFrac = isSlide ? (vec3(1.0) - refResp) : refResp;
-        devFrac = max(mix(refFrac, devFrac, pc.userGrainStrength), vec3(0.0));
+        dyeFrac = max(mix(refResp, dyeFrac, pc.userGrainStrength), vec3(0.0));
     }
 
-    vec3 resp = isSlide ? max(vec3(1.0) - devFrac, vec3(0.0)) : devFrac;
-    vec3 dRaw = stock.hdDMin.rgb + stock.mcLayerDMax.rgb * clamp(resp, vec3(0.0), vec3(1.35));
+    vec3 dRaw = stock.hdDMin.rgb + stock.mcLayerDMax.rgb * clamp(dyeFrac, vec3(0.0), vec3(1.35));
 
     // Shared 3x3 DIR coupler inhibition matrix across developed C/M/Y dye densities
     vec3 finalDensity = applyDirCoupling(dRaw, stock);

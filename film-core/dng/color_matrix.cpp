@@ -384,11 +384,19 @@ ColorTransformResult computeCameraToAcescg(const DngMetadata& meta,
     // Fixed XYZ D50 -> Linear ACEScg (AP1, D60) matrix
     const Mat3 xyzD50ToAcescg = mulMat3(kXyzD60ToAcescg, bradfordAdaptation(kD50Xyz, kD60Xyz));
 
+    // DNG Specification §4: BaselineExposure (tag 50730) specifies EV shift to align
+    // sensor zero-point with normal photographic exposure (e.g., +3.0 EV = 8x on S23+ Expert RAW).
+    const double baselineGain = std::isfinite(meta.baselineExposure)
+        ? std::pow(2.0, std::clamp(static_cast<double>(meta.baselineExposure), -6.0, 6.0))
+        : 1.0;
+
     // Handle fallback when DNG provides neither ColorMatrix nor ForwardMatrix (e.g. raw synthetic fallback)
     if (!hasAnyCm && !hasAnyFm) {
         const Vec3 d65Xyz = {0.95047, 1.0, 1.08883};
         const Mat3 srgbToD50 = mulMat3(bradfordAdaptation(d65Xyz, kD50Xyz), kSrgbToXyzD65);
-        const Mat3 wbDiag = diagMat3(gScale / asShotNeutral[0], 1.0, gScale / asShotNeutral[2]);
+        const Mat3 wbDiag = diagMat3((gScale / asShotNeutral[0]) * baselineGain,
+                                     baselineGain,
+                                     (gScale / asShotNeutral[2]) * baselineGain);
         result.cameraToAcescg = toFloatMat3(mulMat3(xyzD50ToAcescg, mulMat3(srgbToD50, wbDiag)));
         result.estimatedCctKelvin = 5500.f;
         return result;
@@ -495,8 +503,13 @@ ColorTransformResult computeCameraToAcescg(const DngMetadata& meta,
         }
     }
 
-    // Step 4: CIE XYZ (D50) -> Linear ACEScg (AP1, D60)
-    const Mat3 cameraToAcescg = mulMat3(xyzD50ToAcescg, cameraToXyzD50);
+    // Step 4: CIE XYZ (D50) -> Linear ACEScg (AP1, D60) scaled by DNG BaselineExposure
+    Mat3 cameraToAcescg = mulMat3(xyzD50ToAcescg, cameraToXyzD50);
+    if (baselineGain != 1.0) {
+        for (double& elem : cameraToAcescg) {
+            elem *= baselineGain;
+        }
+    }
     result.cameraToAcescg = toFloatMat3(cameraToAcescg);
     return result;
 }

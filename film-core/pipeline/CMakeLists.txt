@@ -53,6 +53,7 @@ foreach(_SHADER ${AGX_SHADER_NAMES})
         OUTPUT "${_SPV}" "${_HDR}"
         COMMAND "${AGX_GLSLC_EXECUTABLE}"
             --target-env=vulkan1.3
+            --target-spv=spv1.5
             -O
             -I "${AGX_SHADERS_DIR}"
             "${_SRC}"

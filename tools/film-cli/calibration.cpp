@@ -161,7 +161,10 @@ std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo
 
                             const float lambda = exposure * sensitivity * (radius * radius);
                             const uint32_t photons = samplePoisson(lambda, rng);
-                            if (static_cast<float>(photons) >= latentThresh) {
+                            const bool formsDye = isSlide
+                                ? (static_cast<float>(photons) < latentThresh)
+                                : (static_cast<float>(photons) >= latentThresh);
+                            if (formsDye) {
                                 const float gauss = (kInvTwoPi / sigma2) * std::exp(-0.5f * dist2 / sigma2);
                                 accum += gauss * invCrystals;
                             }
@@ -177,8 +180,7 @@ std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo
 
             std::array<float, 3> dRaw{};
             for (int c = 0; c < 3; ++c) {
-                const float resp = isSlide ? std::max(1.0f - devFrac[c], 0.0f) : devFrac[c];
-                dRaw[c] = ubo.hdDMin[c] + ubo.mcLayerDMax[c] * std::clamp(resp, 0.0f, 1.35f);
+                dRaw[c] = ubo.hdDMin[c] + ubo.mcLayerDMax[c] * std::clamp(devFrac[c], 0.0f, 1.35f);
             }
             const auto dFinal = applyDir(dRaw, ubo);
             sumD[0] += dFinal[0];
