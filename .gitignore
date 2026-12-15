@@ -1,0 +1,48 @@
+# Build & IDE directories
+build/
+out/
+.cxx/
+.gradle/
+android/.gradle/
+android/build/
+android/**/build/
+android/local.properties
+android/.idea/
+*.iml
+.vscode/
+.vs/
+CMakeUserPresets.json
+
+# Large calibration DNG binaries (keep specs/docs in refs/*.md tracked)
+refs/dng-samples/*.dng
+refs/dng-samples/*.DNG
+*.dng
+*.DNG
+
+# CLI output dumps & temporary renders
+cli-out/
+output/
+*.png
+*.jpg
+*.jpeg
+*.heic
+*.exr
+*.ppm
+*.spv
+
+# CMake FetchContent / third-party build artifacts
+_deps/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.exe
+*.apk
+*.aab
+
+# OS noise
+Thumbs.db
+Desktop.ini
+.DS_Store
