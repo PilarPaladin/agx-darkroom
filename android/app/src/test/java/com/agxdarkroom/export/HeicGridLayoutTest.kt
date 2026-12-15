@@ -92,4 +92,67 @@ class HeicGridLayoutTest {
         assertEquals(0x33.toByte(), bytes[uvSampleOff + 2])
         assertEquals(0x44.toByte(), bytes[uvSampleOff + 3])
     }
+
+    @Test
+    fun `copyP010TileToNv12WithStride converts 10-bit P010 to 8-bit NV12 with edge clamping`() {
+        val srcWidth = 4
+        val encW = 4
+        val encH = 4
+        val srcY = ByteArray(srcWidth * 2 * encH)
+        val srcUV = ByteArray(srcWidth * 2 * (encH / 2))
+
+        // Full white 10-bit sample (1023 << 6 = 0xFFC0) in col 3, mid-gray (512 << 6 = 0x8000) elsewhere
+        for (y in 0 until encH) {
+            for (x in 0 until encW) {
+                val u16 = if (x == 3) (1023 shl 6) else (512 shl 6)
+                val off = y * srcWidth * 2 + x * 2
+                srcY[off] = (u16 and 0xFF).toByte()
+                srcY[off + 1] = ((u16 ushr 8) and 0xFF).toByte()
+            }
+        }
+        // Neutral chroma (512 << 6) at (0,0), max chroma (1023 << 6, 0) at (1,1)
+        for (y in 0 until 2) {
+            for (x in 0 until 2) {
+                val u16 = if (x == 1 && y == 1) (1023 shl 6) else (512 shl 6)
+                val v16 = if (x == 1 && y == 1) 0 else (512 shl 6)
+                val off = y * srcWidth * 2 + x * 4
+                srcUV[off + 0] = (u16 and 0xFF).toByte()
+                srcUV[off + 1] = ((u16 ushr 8) and 0xFF).toByte()
+                srcUV[off + 2] = (v16 and 0xFF).toByte()
+                srcUV[off + 3] = ((v16 ushr 8) and 0xFF).toByte()
+            }
+        }
+
+        val tileW = 6
+        val tileH = 6
+        val dstStrideBytes = 8
+        val dstSliceHeight = 8
+        val outBuf = ByteBuffer.allocate(dstStrideBytes * dstSliceHeight + dstStrideBytes * (tileH / 2))
+
+        HeicP3Exporter.copyP010TileToNv12WithStride(
+            srcY = srcY,
+            srcUV = srcUV,
+            srcWidth = srcWidth,
+            encWidth = encW,
+            encHeight = encH,
+            tileOriginX = 0,
+            tileOriginY = 0,
+            tileWidth = tileW,
+            tileHeight = tileH,
+            dstStrideBytes = dstStrideBytes,
+            dstSliceHeight = dstSliceHeight,
+            dstBuffer = outBuf
+        )
+
+        val bytes = outBuf.array()
+        // Clamped bottom-right Y pixel (row 5, col 5) comes from col 3 (1023) -> 255
+        assertEquals(255, bytes[5 * dstStrideBytes + 5].toInt() and 0xFF)
+        // Mid-gray Y pixel (row 0, col 0) comes from 512 -> 127 or 128 depending on Bayer threshold
+        val midY = bytes[0].toInt() and 0xFF
+        assertEquals(true, midY in 127..128)
+        // Clamped bottom-right UV pair (uvRow 2, uvCol 2) comes from (1,1) -> U=255, V=0
+        val uvOff = dstStrideBytes * dstSliceHeight + 2 * dstStrideBytes + 2 * 2
+        assertEquals(255, bytes[uvOff].toInt() and 0xFF)
+        assertEquals(0, bytes[uvOff + 1].toInt() and 0xFF)
+    }
 }

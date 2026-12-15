@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.WbMode
@@ -364,9 +365,16 @@ fun DarkroomScreen(viewModel: DarkroomViewModel) {
                         onClick = { viewModel.selectEmulsionMode(EmulsionMode.MONTE_CARLO) }
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val is10b = state.controls.heicBitDepthMode == HeicBitDepthMode.ARCHIVAL_10BIT_P3
                     CompactToggleChip(
-                        label = "P3 HEIC 10b",
+                        label = if (is10b) "10b" else "8b",
+                        selected = is10b,
+                        accent = AgxColors.CyanAccent,
+                        onClick = { viewModel.toggleHeicBitDepthMode() }
+                    )
+                    CompactToggleChip(
+                        label = "P3 HEIC",
                         selected = false,
                         accent = AgxColors.AmberSafelight,
                         onClick = { viewModel.exportHeicP3() }

@@ -212,7 +212,27 @@ int main() {
         }
     }
 
-    // 2. Also verify single-frame muxHevcMain10ToDisplayP3Heic has ispe essential == false
+    // 2. Test 8-bit HEVC Main Gallery-Zoom tiled HEIF 'grid' (ftyp omits 'heix', pixi == 8,8,8)
+    HeicTiledMuxInput in8 = in;
+    in8.bitDepth = 8;
+    const HeicMuxResult res8 = muxTiledHevcMain10ToDisplayP3Heic(in8);
+    assert(res8.ok);
+    const auto topBoxes8 = listChildBoxes(res8.heicBytes, 0, res8.heicBytes.size());
+    // ftyp for 8-bit Main: 8 (hdr) + 4 (heic) + 4 (minor) + 4 (mif1) + 4 (heic) = 24 bytes (no 'heix')
+    assert(topBoxes8[0].type == "ftyp" && topBoxes8[0].size == 24);
+    const auto metaBoxes8 = listChildBoxes(
+        res8.heicBytes, topBoxes8[1].payloadStart + 4, topBoxes8[1].start + topBoxes8[1].size);
+    const BoxSpan* iprp8 = findBox(metaBoxes8, "iprp");
+    const auto iprpBoxes8 = listChildBoxes(res8.heicBytes, iprp8->payloadStart, iprp8->start + iprp8->size);
+    const BoxSpan* ipco8 = findBox(iprpBoxes8, "ipco");
+    const auto props8 = listChildBoxes(res8.heicBytes, ipco8->payloadStart, ipco8->start + ipco8->size);
+    assert(props8[2].type == "pixi");
+    assert(res8.heicBytes[props8[2].payloadStart + 4] == 3);
+    assert(res8.heicBytes[props8[2].payloadStart + 5] == 8);
+    assert(res8.heicBytes[props8[2].payloadStart + 6] == 8);
+    assert(res8.heicBytes[props8[2].payloadStart + 7] == 8);
+
+    // 3. Also verify single-frame muxHevcMain10ToDisplayP3Heic has ispe essential == false
     HeicMuxInput singleIn{};
     singleIn.csdAnnexBData = csd.data();
     singleIn.csdAnnexBSize = csd.size();
@@ -224,7 +244,7 @@ int main() {
     const HeicMuxResult singleRes = muxHevcMain10ToDisplayP3Heic(singleIn);
     assert(singleRes.ok);
 
-    std::printf("heic_muxer_test: ALL PASS (48-tile 4080x3060 grid HEIC = %zu bytes, ispe ess=0, dimg=48, iloc=50)\n",
-                bytes.size());
+    std::printf("heic_muxer_test: ALL PASS (10b=%zu B + 8b=%zu B 48-tile 4080x3060 grid HEIC, ispe ess=0, dimg=48, iloc=50)\n",
+                bytes.size(), res8.heicBytes.size());
     return 0;
 }

@@ -30,6 +30,18 @@ data class ExportOutcome(
     val error: String = ""
 )
 
+/**
+ * Dual-profile Display P3 HEIC export mode:
+ * - GALLERY_ZOOM_8BIT_P3 (Default): 512x512 tiled HEVC Main (8-bit, Bayer-dithered from 10-bit P010)
+ *   with canonical Display P3 ICC + nclx — 100% compatible with Samsung Gallery's Maruchi/libhevcd
+ *   pinch-to-zoom tile decoder while preserving wide Display P3 gamut!
+ * - ARCHIVAL_10BIT_P3: 512x512 tiled HEVC Main10 (true 10-bit P010) with canonical Display P3 ICC + nclx.
+ */
+enum class HeicBitDepthMode(val bits: Int, val shortLabel: String) {
+    GALLERY_ZOOM_8BIT_P3(8, "8b P3"),
+    ARCHIVAL_10BIT_P3(10, "10b P3")
+}
+
 data class HeicGridGeometry(
     val outputWidth: Int,
     val outputHeight: Int,
@@ -67,11 +79,12 @@ data class HeicGridGeometry(
 }
 
 /**
- * 10-bit Display P3 Tiled HEIF ('grid') Export Pipeline:
+ * Display P3 Tiled HEIF ('grid') Export Pipeline:
  * 1. Vulkan Pass 4 outputs full-range 10-bit P010 (Y + interleaved UV, left-aligned << 6).
- * 2. Splits P010 into 512x512 edge-clamped tiles (e.g., 8x6 = 48 tiles for 4080x3060) and encodes
- *    each tile sequentially through ONE Android HW MediaCodec (HEVCProfileMain10, COLOR_FormatYUVP010,
- *    intra-only) for crisp Level 3.1/4.0 tiles compatible with Samsung Gallery / SkHeifCodec zoom.
+ * 2. Splits into 512x512 edge-clamped tiles (e.g., 8x6 = 48 tiles for 4080x3060) and encodes
+ *    each tile sequentially through ONE Android HW MediaCodec:
+ *    - GALLERY_ZOOM_8BIT_P3: HEVCProfileMain + NV12 (4x4 Bayer-dithered from 10-bit P010) -> full Samsung Gallery pinch-to-zoom.
+ *    - ARCHIVAL_10BIT_P3: HEVCProfileMain10 + COLOR_FormatYUVP010 -> true 10-bit archival HEIC.
  * 3. Native C++20 ISOBMFF muxer wraps all tiles into ISO/IEC 23008-12 HEIF 'grid' with non-essential
  *    'ispe', hidden 'hvc1' tiles, 'dimg' references, canonical Display P3 ICC ('colr' 'prof') +
  *    'colr' 'nclx' (primaries=12, transfer=13, matrix=6, full_range=1) + EXIF TIFF item.
@@ -81,11 +94,20 @@ object HeicP3Exporter {
     private const val TAG = "HeicP3Exporter"
     private const val CODEC_TIMEOUT_US = 100_000L
 
+    // 4x4 Bayer ordered dithering thresholds scaled to [-511..+511] for 10-bit -> 8-bit quantization
+    private val BAYER_4X4 = intArrayOf(
+         0,  8,  2, 10,
+        12,  4, 14,  6,
+         3, 11,  1,  9,
+        15,  7, 13,  5
+    )
+
     fun exportFullResHeicP3(
         context: Context,
         pipeline: AgxPipelineManager,
         request: DarkroomRenderRequest,
-        priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM
+        priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM,
+        bitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
     ): ExportOutcome {
         val exportReq = request.copy(
             outputTarget = OutputTarget.EXPORT_P010_P3,
@@ -106,12 +128,16 @@ object HeicP3Exporter {
             return ExportOutcome(ok = false, error = "Invalid even HEVC dimensions")
         }
 
-        val encoded = encodeHevcMain10TiledP010(
+        val encoded = encodeHevcTiled(
             p010Y = p010Y,
             p010UV = p010UV,
             srcWidth = renderResult.width,
-            grid = grid
-        ) ?: return ExportOutcome(ok = false, error = "Hardware HEVC Main10 512x512 tiled MediaCodec encoding failed")
+            grid = grid,
+            bitDepthMode = bitDepthMode
+        ) ?: return ExportOutcome(
+            ok = false,
+            error = "Hardware HEVC ${bitDepthMode.shortLabel} 512x512 tiled MediaCodec encoding failed"
+        )
 
         val meta: NativeDngMetadata? = pipeline.activeMetadata
         val orientation = meta?.orientation ?: 1
@@ -124,6 +150,7 @@ object HeicP3Exporter {
             gridRows = grid.gridRows,
             outputWidth = grid.outputWidth,
             outputHeight = grid.outputHeight,
+            bitDepth = bitDepthMode.bits,
             orientation = orientation,
             make = meta?.make?.ifBlank { "samsung" } ?: "samsung",
             model = meta?.model?.ifBlank { "SM-S916B" } ?: "SM-S916B",
@@ -139,6 +166,7 @@ object HeicP3Exporter {
             context = context,
             heicBytes = heicBytes,
             stockShortName = request.stock.shortName,
+            bitDepthMode = bitDepthMode,
             outputWidth = grid.outputWidth,
             outputHeight = grid.outputHeight,
             exifOrientation = orientation
@@ -150,12 +178,14 @@ object HeicP3Exporter {
         val tileIdrsAnnexB: Array<ByteArray>
     )
 
-    private fun encodeHevcMain10TiledP010(
+    private fun encodeHevcTiled(
         p010Y: ByteArray,
         p010UV: ByteArray,
         srcWidth: Int,
-        grid: HeicGridGeometry
+        grid: HeicGridGeometry,
+        bitDepthMode: HeicBitDepthMode
     ): HevcTiledEncodedStill? {
+        val is10Bit = (bitDepthMode == HeicBitDepthMode.ARCHIVAL_10BIT_P3)
         var codec: MediaCodec? = null
         try {
             val format = MediaFormat.createVideoFormat(
@@ -163,15 +193,25 @@ object HeicP3Exporter {
                 grid.tileWidth,
                 grid.tileHeight
             ).apply {
-                setInteger(
-                    MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010
-                )
-                setInteger(
-                    MediaFormat.KEY_PROFILE,
-                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-                )
-                // ~18 Mbps at 30 fps => ~75 KB per 512x512 10-bit intra tile (~3.5 MB for 12 MP)
+                if (is10Bit) {
+                    setInteger(
+                        MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010
+                    )
+                    setInteger(
+                        MediaFormat.KEY_PROFILE,
+                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                    )
+                } else {
+                    setInteger(
+                        MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+                    )
+                    setInteger(
+                        MediaFormat.KEY_PROFILE,
+                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                    )
+                }
                 setInteger(MediaFormat.KEY_BIT_RATE, 18_000_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 0) // Every tile is an independent IDR frame
@@ -185,12 +225,12 @@ object HeicP3Exporter {
             codec.start()
 
             val inputFormat = codec.inputFormat
+            val minRowBytes = if (is10Bit) grid.tileWidth * 2 else grid.tileWidth
             val strideBytes = if (inputFormat.containsKey(MediaFormat.KEY_STRIDE)) {
                 val s = inputFormat.getInteger(MediaFormat.KEY_STRIDE)
-                // Some HALs report pixel stride instead of byte stride for P010; ensure >= tileWidth * 2
-                if (s < grid.tileWidth * 2) s * 2 else s
+                if (is10Bit && s < minRowBytes) s * 2 else s.coerceAtLeast(minRowBytes)
             } else {
-                grid.tileWidth * 2
+                minRowBytes
             }
             val sliceHeight = if (inputFormat.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) {
                 inputFormat.getInteger(MediaFormat.KEY_SLICE_HEIGHT).coerceAtLeast(grid.tileHeight)
@@ -209,7 +249,6 @@ object HeicP3Exporter {
 
             val deadlineMs = System.currentTimeMillis() + 20_000L
             while (!receivedEos && System.currentTimeMillis() < deadlineMs) {
-                // Feed input tiles while HW encoder has free input slots
                 if (!sentEos) {
                     val inIdx = codec.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
@@ -219,20 +258,37 @@ object HeicP3Exporter {
                                 inBuf.clear()
                                 val tileRow = nextTileToSubmit / grid.gridCols
                                 val tileCol = nextTileToSubmit % grid.gridCols
-                                val writtenBytes = copyP010TileWithStride(
-                                    srcY = p010Y,
-                                    srcUV = p010UV,
-                                    srcWidth = srcWidth,
-                                    encWidth = grid.outputWidth,
-                                    encHeight = grid.outputHeight,
-                                    tileOriginX = tileCol * grid.tileWidth,
-                                    tileOriginY = tileRow * grid.tileHeight,
-                                    tileWidth = grid.tileWidth,
-                                    tileHeight = grid.tileHeight,
-                                    dstStrideBytes = strideBytes,
-                                    dstSliceHeight = sliceHeight,
-                                    dstBuffer = inBuf
-                                )
+                                val writtenBytes = if (is10Bit) {
+                                    copyP010TileWithStride(
+                                        srcY = p010Y,
+                                        srcUV = p010UV,
+                                        srcWidth = srcWidth,
+                                        encWidth = grid.outputWidth,
+                                        encHeight = grid.outputHeight,
+                                        tileOriginX = tileCol * grid.tileWidth,
+                                        tileOriginY = tileRow * grid.tileHeight,
+                                        tileWidth = grid.tileWidth,
+                                        tileHeight = grid.tileHeight,
+                                        dstStrideBytes = strideBytes,
+                                        dstSliceHeight = sliceHeight,
+                                        dstBuffer = inBuf
+                                    )
+                                } else {
+                                    copyP010TileToNv12WithStride(
+                                        srcY = p010Y,
+                                        srcUV = p010UV,
+                                        srcWidth = srcWidth,
+                                        encWidth = grid.outputWidth,
+                                        encHeight = grid.outputHeight,
+                                        tileOriginX = tileCol * grid.tileWidth,
+                                        tileOriginY = tileRow * grid.tileHeight,
+                                        tileWidth = grid.tileWidth,
+                                        tileHeight = grid.tileHeight,
+                                        dstStrideBytes = strideBytes,
+                                        dstSliceHeight = sliceHeight,
+                                        dstBuffer = inBuf
+                                    )
+                                }
                                 val ptsUs = nextTileToSubmit * 33_333L
                                 codec.queueInputBuffer(inIdx, 0, writtenBytes, ptsUs, 0)
                                 nextTileToSubmit++
@@ -247,7 +303,6 @@ object HeicP3Exporter {
                     }
                 }
 
-                // Drain encoded tile outputs concurrently to prevent HW pipeline stalls
                 var draining = true
                 while (draining) {
                     val outIdx = codec.dequeueOutputBuffer(bufferInfo, if (sentEos) CODEC_TIMEOUT_US else 5_000L)
@@ -288,7 +343,7 @@ object HeicP3Exporter {
             }
 
             if (tileFrames.size != totalTiles) {
-                Log.e(TAG, "HEVC Main10 tiled encode count mismatch: got ${tileFrames.size}, expected $totalTiles")
+                Log.e(TAG, "HEVC ${bitDepthMode.shortLabel} tiled encode count mismatch: got ${tileFrames.size}, expected $totalTiles")
                 return null
             }
 
@@ -297,7 +352,7 @@ object HeicP3Exporter {
                 tileIdrsAnnexB = tileFrames.toTypedArray()
             )
         } catch (t: Throwable) {
-            Log.e(TAG, "HEVC Main10 tiled encode error", t)
+            Log.e(TAG, "HEVC ${bitDepthMode.shortLabel} tiled encode error", t)
             return null
         } finally {
             try {
@@ -312,7 +367,110 @@ object HeicP3Exporter {
     }
 
     /**
-     * Copies a single (tileWidth x tileHeight) P010 tile from the full-frame Vulkan P010 buffers
+     * Converts a single (tileWidth x tileHeight) 10-bit P010 tile into 8-bit NV12 (YUV420SemiPlanar)
+     * with 4x4 Bayer ordered dithering so Display P3 gradients stay banding-free while remaining
+     * 100% decodable by Samsung Gallery's Maruchi/libhevcd pinch-to-zoom engine.
+     */
+    internal fun copyP010TileToNv12WithStride(
+        srcY: ByteArray,
+        srcUV: ByteArray,
+        srcWidth: Int,
+        encWidth: Int,
+        encHeight: Int,
+        tileOriginX: Int,
+        tileOriginY: Int,
+        tileWidth: Int,
+        tileHeight: Int,
+        dstStrideBytes: Int,
+        dstSliceHeight: Int,
+        dstBuffer: ByteBuffer
+    ): Int {
+        val alignedSrcWidth = (srcWidth + 1) and 1.inv()
+        val srcYRowStride = alignedSrcWidth * 2
+        val srcUvRowStride = alignedSrcWidth * 2
+
+        val validW = minOf(tileWidth, (encWidth - tileOriginX).coerceAtLeast(0))
+        val validH = minOf(tileHeight, (encHeight - tileOriginY).coerceAtLeast(0))
+        val uvHeight = tileHeight / 2
+        val validUvW = validW / 2
+        val validUvH = validH / 2
+        val padRow = ByteArray((dstStrideBytes - tileWidth).coerceAtLeast(0))
+        val yRowOut = ByteArray(tileWidth)
+        val uvRowOut = ByteArray(tileWidth)
+
+        val totalRequired = dstStrideBytes * dstSliceHeight + dstStrideBytes * uvHeight
+        val writeSize = minOf(totalRequired, dstBuffer.capacity())
+
+        // 1. Y plane (1 byte per luma sample, Bayer-dithered from 10-bit [0..1023] -> 8-bit [0..255])
+        for (r in 0 until tileHeight) {
+            val clampedRow = if (validH > 0) tileOriginY + minOf(r, validH - 1) else 0
+            val srcRowBase = clampedRow * srcYRowStride + tileOriginX * 2
+            val bayerRowOff = (r and 3) shl 2
+            var lastY8 = 0
+            for (c in 0 until tileWidth) {
+                val sc = if (validW > 0) minOf(c, validW - 1) else 0
+                val off = srcRowBase + sc * 2
+                if (validW > 0 && off + 1 < srcY.size) {
+                    val u16 = (srcY[off].toInt() and 0xFF) or ((srcY[off + 1].toInt() and 0xFF) shl 8)
+                    val v10 = (u16 ushr 6) and 0x3FF
+                    // 4x4 Bayer dither in [0..1022] centered around 511
+                    val dither = (BAYER_4X4[bayerRowOff + (c and 3)] * 64) + 31
+                    lastY8 = ((v10 * 255 + dither) / 1023).coerceIn(0, 255)
+                }
+                yRowOut[c] = lastY8.toByte()
+            }
+            if (dstBuffer.remaining() >= tileWidth) {
+                dstBuffer.put(yRowOut)
+            }
+            if (padRow.isNotEmpty() && dstBuffer.remaining() >= padRow.size) {
+                dstBuffer.put(padRow)
+            }
+        }
+
+        // Advance to HW sliceHeight boundary before NV12 interleaved UV plane
+        val yPlaneEnd = (dstStrideBytes * dstSliceHeight).coerceAtMost(dstBuffer.capacity())
+        if (dstBuffer.position() < yPlaneEnd) {
+            dstBuffer.position(yPlaneEnd)
+        }
+
+        // 2. Interleaved UV plane (2 bytes per 2x2 block: 1 byte U + 1 byte V)
+        val uvOriginXBytes = (tileOriginX / 2) * 4
+        val uvOriginY = tileOriginY / 2
+        val tileUvCols = tileWidth / 2
+        for (r in 0 until uvHeight) {
+            val clampedUvRow = if (validUvH > 0) uvOriginY + minOf(r, validUvH - 1) else 0
+            val srcRowBase = clampedUvRow * srcUvRowStride + uvOriginXBytes
+            val bayerRowOff = (r and 3) shl 2
+            var lastU8 = 128
+            var lastV8 = 128
+            for (c in 0 until tileUvCols) {
+                val sc = if (validUvW > 0) minOf(c, validUvW - 1) else 0
+                val off = srcRowBase + sc * 4
+                if (validUvW > 0 && off + 3 < srcUV.size) {
+                    val u16 = (srcUV[off].toInt() and 0xFF) or ((srcUV[off + 1].toInt() and 0xFF) shl 8)
+                    val v16 = (srcUV[off + 2].toInt() and 0xFF) or ((srcUV[off + 3].toInt() and 0xFF) shl 8)
+                    val u10 = (u16 ushr 6) and 0x3FF
+                    val v10 = (v16 ushr 6) and 0x3FF
+                    val dither = (BAYER_4X4[bayerRowOff + (c and 3)] * 64) + 31
+                    lastU8 = ((u10 * 255 + dither) / 1023).coerceIn(0, 255)
+                    lastV8 = ((v10 * 255 + dither) / 1023).coerceIn(0, 255)
+                }
+                uvRowOut[c * 2] = lastU8.toByte()
+                uvRowOut[c * 2 + 1] = lastV8.toByte()
+            }
+            if (dstBuffer.remaining() >= tileWidth) {
+                dstBuffer.put(uvRowOut)
+            }
+            if (padRow.isNotEmpty() && dstBuffer.remaining() >= padRow.size) {
+                dstBuffer.put(padRow)
+            }
+        }
+
+        return writeSize
+    }
+
+    /**
+     * Copies a single (tileWidth x tileHeight) 10-bit P010 tile from the full-frame Vulkan P010 buffers
      * into MediaCodec's stride/slice-height aligned input buffer, edge-clamping right and bottom
      * border tiles to prevent sharp black padding artifacts in HEVC DCT blocks.
      */
@@ -330,7 +488,6 @@ object HeicP3Exporter {
         dstSliceHeight: Int,
         dstBuffer: ByteBuffer
     ): Int {
-        // Matches film_pipeline.cpp: p010StrideY = (reqW + 1u) & ~1u (in uint16 samples)
         val alignedSrcWidth = (srcWidth + 1) and 1.inv()
         val srcYRowStride = alignedSrcWidth * 2
         val srcUvRowStride = alignedSrcWidth * 2
@@ -346,7 +503,6 @@ object HeicP3Exporter {
         val totalRequired = dstStrideBytes * dstSliceHeight + dstStrideBytes * uvHeight
         val writeSize = minOf(totalRequired, dstBuffer.capacity())
 
-        // 1. Copy Y plane with right & bottom edge clamping
         for (r in 0 until tileHeight) {
             val clampedRow = if (validH > 0) tileOriginY + minOf(r, validH - 1) else 0
             val srcRowBase = clampedRow * srcYRowStride + tileOriginX * 2
@@ -371,13 +527,11 @@ object HeicP3Exporter {
             }
         }
 
-        // Advance to HW sliceHeight boundary before UV plane
         val yPlaneEnd = (dstStrideBytes * dstSliceHeight).coerceAtMost(dstBuffer.capacity())
         if (dstBuffer.position() < yPlaneEnd) {
             dstBuffer.position(yPlaneEnd)
         }
 
-        // 2. Copy interleaved UV plane (each UV pair is 4 bytes = uint16 U + uint16 V) with edge clamping
         val uvOriginXBytes = (tileOriginX / 2) * 4
         val uvOriginY = tileOriginY / 2
         for (r in 0 until uvHeight) {
@@ -415,13 +569,15 @@ object HeicP3Exporter {
         context: Context,
         heicBytes: ByteArray,
         stockShortName: String,
+        bitDepthMode: HeicBitDepthMode,
         outputWidth: Int,
         outputHeight: Int,
         exifOrientation: Int
     ): ExportOutcome {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val slug = stockShortName.replace(Regex("[^A-Za-z0-9]"), "")
-        val displayName = "AgX_${slug}_${stamp}_P3.heic"
+        val suffix = if (bitDepthMode == HeicBitDepthMode.ARCHIVAL_10BIT_P3) "P3_10b" else "P3"
+        val displayName = "AgX_${slug}_${stamp}_${suffix}.heic"
 
         val isQuarterTurn = exifOrientation == 6 || exifOrientation == 8
         val dispW = if (isQuarterTurn) outputHeight else outputWidth

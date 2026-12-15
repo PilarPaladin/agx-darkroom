@@ -9,6 +9,7 @@ import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.agxdarkroom.AgxDarkroomApp
+import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.export.HeicP3Exporter
 import com.agxdarkroom.export.JpegSrgbExporter
 import com.agxdarkroom.nativebridge.AgxPipelineManager
@@ -148,6 +149,21 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     fun selectEmulsionMode(mode: EmulsionMode) = updateControls(immediate = true) { it.copy(emulsionMode = mode) }
     fun selectXRayStage(stage: XRayStage) = updateControls(immediate = true) { it.copy(xrayStage = stage) }
     fun toggleSplitScreen(enabled: Boolean) = updateControls(immediate = true) { it.copy(splitScreenEnabled = enabled) }
+    fun toggleHeicBitDepthMode() {
+        _uiState.update { st ->
+            val next = if (st.controls.heicBitDepthMode == HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3) {
+                HeicBitDepthMode.ARCHIVAL_10BIT_P3
+            } else {
+                HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
+            }
+            val hint = if (next == HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3) {
+                "HEIC Export: 8-bit Display P3 (Samsung Gallery full pinch-to-zoom)"
+            } else {
+                "HEIC Export: 10-bit Display P3 (Archival HEVC Main10)"
+            }
+            st.copy(controls = st.controls.copy(heicBitDepthMode = next), statusBanner = hint)
+        }
+    }
     fun updateSplitPosition(pos: Float) {
         _uiState.update { it.copy(controls = it.controls.copy(splitPosition = pos.coerceIn(0.05f, 0.95f))) }
     }
@@ -378,16 +394,28 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     fun exportHeicP3() {
         if (_uiState.value.metadata == null || _uiState.value.isExporting) return
         viewModelScope.launch {
-            _uiState.update { it.copy(isExporting = true, statusBanner = "Exporting 10-bit Display P3 HEIC...") }
+            val mode = _uiState.value.controls.heicBitDepthMode
+            val label = if (mode == HeicBitDepthMode.ARCHIVAL_10BIT_P3) {
+                "10-bit Display P3 HEIC (Archival Main10)"
+            } else {
+                "8-bit Display P3 HEIC (Gallery Zoom)"
+            }
+            _uiState.update { it.copy(isExporting = true, statusBanner = "Exporting $label...") }
             val req = _uiState.value.controls.toRenderRequest()
             val outcome = withContext(Dispatchers.IO) {
-                HeicP3Exporter.exportFullResHeicP3(app, pipeline, req, GpuPriority.FOREGROUND_DARKROOM)
+                HeicP3Exporter.exportFullResHeicP3(
+                    context = app,
+                    pipeline = pipeline,
+                    request = req,
+                    priority = GpuPriority.FOREGROUND_DARKROOM,
+                    bitDepthMode = mode
+                )
             }
             _uiState.update {
                 it.copy(
                     isExporting = false,
                     statusBanner = if (outcome.ok) {
-                        "Saved 10-bit P3 HEIC: ${outcome.displayName} (${outcome.byteSize / 1024} KB)"
+                        "Saved ${mode.shortLabel} HEIC: ${outcome.displayName} (${outcome.byteSize / 1024} KB)"
                     } else {
                         "HEIC Export failed: ${outcome.error}"
                     }

@@ -104,14 +104,23 @@ std::array<float, 3> evalHybridDensity(float exposure, const FilmStockUBO& ubo) 
     return applyDir(dRaw, ubo);
 }
 
+bool testPoissonThresholdErlang(float lambda, int k, uint32_t& state) {
+    if (lambda <= 0.0f) return false;
+    float negLogProd = 0.0f;
+    for (int i = 0; i < k; ++i) {
+        negLogProd -= std::log(std::max(pcgFloat01(state), 1e-7f));
+    }
+    return negLogProd <= lambda;
+}
+
 // Mirrors Pass 3B (emulsion_montecarlo.comp) weight-normalized 3x3 overlapping dye-cloud simulation
 std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo, uint32_t patchSize, uint32_t seed) {
     const bool isMono = ubo.stockMeta[1] > 0.5f;
     const bool isSlide = ubo.stockMeta[2] > 0.5f;
-    const int crystalsPerCell = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[0])), 4, 48);
+    const int crystalsPerCell = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[0])), 4, 96);
     const float logRMean = ubo.mcCrystalParams[1];
     const float logRSigma = ubo.mcCrystalParams[2];
-    const float latentThresh = std::max(ubo.mcCrystalParams[3], 1.0f);
+    const int latentK = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[3])), 1, 8);
     const float dyeCloudScale = std::max(ubo.mcSensitivity[3], 0.5f);
 
     const uint32_t layerCount = isMono ? 1u : 3u;
@@ -149,7 +158,7 @@ std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo
                             const float ry = static_cast<float>(cy) + uy;
 
                             const float radius = std::exp(logRMean + logRSigma * sampleNormal(rng));
-                            const float sigma = std::clamp(radius * dyeCloudScale, 0.42f, 0.95f);
+                            const float sigma = std::clamp(radius * dyeCloudScale, 0.28f, 0.48f);
                             const float sigma2 = sigma * sigma;
 
                             const float ddx = vx - rx;
@@ -164,10 +173,8 @@ std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo
                             totalWeight += w;
 
                             const float lambda = exposure * sensitivity * captureArea;
-                            const uint32_t photons = samplePoisson(lambda, rng);
-                            const bool formsDye = isSlide
-                                ? (static_cast<float>(photons) < latentThresh)
-                                : (static_cast<float>(photons) >= latentThresh);
+                            const bool exposed = testPoissonThresholdErlang(lambda, latentK, rng);
+                            const bool formsDye = isSlide ? (!exposed) : exposed;
                             if (formsDye) {
                                 devWeight += w;
                             }

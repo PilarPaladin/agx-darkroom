@@ -36,6 +36,20 @@ layout(push_constant) uniform MonteCarloPC {
     uint  mcSeed;
 } pc;
 
+// Exact Erlang-k / Gamma(k,1) Poisson arrival threshold test:
+// Mathematically identical to P(Poisson(lambda) >= k) for all lambda >= 0,
+// with zero variable-length loops and zero approximation.
+bool testPoissonThresholdErlang(float lambda, int k, inout uint rng) {
+    if (lambda <= 0.0) {
+        return false;
+    }
+    float negLogProd = 0.0;
+    for (int i = 0; i < k; ++i) {
+        negLogProd -= log(max(pcgFloat01(rng), 1e-7));
+    }
+    return negLogProd <= lambda;
+}
+
 float simulateLayerMcFraction(
     vec2 virtualPos,
     ivec2 baseCell,
@@ -44,10 +58,10 @@ float simulateLayerMcFraction(
     bool isMono,
     bool isSlide
 ) {
-    int crystalsPerCell = clamp(int(round(stock.mcCrystalParams.x)), 4, 48);
+    int crystalsPerCell = clamp(int(round(stock.mcCrystalParams.x)), 4, 96);
     float logRMean = stock.mcCrystalParams.y;
     float logRSigma = stock.mcCrystalParams.z;
-    float latentThresh = max(stock.mcCrystalParams.w, 1.0);
+    int latentK = clamp(int(round(stock.mcCrystalParams.w)), 1, 8);
     float sensitivity = stock.mcSensitivity[layerIdx];
     float dyeCloudScale = max(stock.mcSensitivity.w, 0.5);
 
@@ -72,10 +86,11 @@ float simulateLayerMcFraction(
                 float uy = pcgFloat01(rng);
                 vec2 crystalPos = vec2(cell) + vec2(ux, uy);
 
-                // Log-normal silver halide crystal radius and smooth overlapping Gaussian dye cloud
+                // Log-normal silver halide crystal radius; sigma clamped to [0.28, 0.48]
+                // so >96% of Gaussian dye cloud energy sits cleanly inside the 3x3 stencil.
                 vec2 norm2 = sampleNormal2(rng);
                 float radius = exp(logRMean + logRSigma * norm2.x);
-                float sigma = clamp(radius * dyeCloudScale, 0.42, 0.95);
+                float sigma = clamp(radius * dyeCloudScale, 0.28, 0.48);
                 float sigma2 = sigma * sigma;
 
                 // Early distance cull outside 3.0-sigma dye cloud footprint
@@ -102,16 +117,13 @@ float simulateLayerMcFraction(
                     ? dot(localExp, stock.bwSpectralWeights.rgb)
                     : localExp[layerIdx];
 
-                // Poisson photon arrivals proportional to crystal capture area (r^2)
+                // Exact Erlang-k Poisson photon arrival test (latent image threshold k = 4)
                 float lambda = eLayer * sensitivity * captureArea;
-                uint photons = samplePoisson(lambda, rng);
+                bool exposed = testPoissonThresholdErlang(lambda, latentK, rng);
 
-                // Negative (C-41/B&W): exposed crystals (photons >= 4) form dye.
-                // Slide positive (E-6 reversal): unexposed crystals (photons < 4) form positive dye.
-                bool formsDye = isSlide
-                    ? (float(photons) < latentThresh)
-                    : (float(photons) >= latentThresh);
-
+                // Negative (C-41/B&W): exposed crystals form dye.
+                // Slide positive (E-6 reversal): unexposed crystals form positive dye.
+                bool formsDye = isSlide ? (!exposed) : exposed;
                 if (formsDye) {
                     devWeight += w;
                 }
@@ -146,6 +158,7 @@ void main() {
         float fMono = simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 0u, true, isSlide);
         dyeFrac = vec3(fMono);
     } else {
+        // 100% independent C/M/Y silver halide emulsion layers (coupled ONLY via 3x3 DIR matrix below)
         dyeFrac = vec3(
             simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 0u, false, isSlide),
             simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 1u, false, isSlide),
@@ -153,22 +166,14 @@ void main() {
         );
     }
 
-    // Physical proxy aperture-area averaging (full-res >= 2500px and 1:1 ROI remain 1.0 unattenuated)
+    // Physical proxy aperture-area averaging (full-res >= 2500px and 1:1 ROI remain 1.0 unattenuated).
+    // At full-res/ROI with userGrainStrength == 1.0, ZERO Hybrid blending occurs.
     float apertureScale = (pc.effectiveShortEdge < 2500.0)
         ? sqrt(clamp(pc.effectiveShortEdge / 3000.0, 0.35, 1.0))
         : 1.0;
     float effectiveGrain = pc.userGrainStrength * apertureScale;
 
-    if (!isMono) {
-        // Zero-mean dye-cloud luminance/chroma coupling preserves exact H&D mean while preventing
-        // artificial magenta/green digital chroma snow on C-41/E-6 stocks.
-        vec3 centerExp = max(imageLoad(uPass2In, px).rgb, vec3(0.0));
-        vec3 refResp = evalHybridRawFraction(centerExp, stock);
-        vec3 delta = (dyeFrac - refResp) * effectiveGrain;
-        float dLuma = dot(delta, vec3(0.25, 0.55, 0.20));
-        float chromaCoupling = clamp(stock.grainParams.w, 0.35, 1.0);
-        dyeFrac = clamp(refResp + mix(vec3(dLuma), delta, chromaCoupling), vec3(0.0), vec3(1.0));
-    } else if (abs(effectiveGrain - 1.0) > 1e-3) {
+    if (abs(effectiveGrain - 1.0) > 1e-3) {
         vec3 centerExp = max(imageLoad(uPass2In, px).rgb, vec3(0.0));
         vec3 refResp = evalHybridRawFraction(centerExp, stock);
         dyeFrac = clamp(mix(refResp, dyeFrac, effectiveGrain), vec3(0.0), vec3(1.0));

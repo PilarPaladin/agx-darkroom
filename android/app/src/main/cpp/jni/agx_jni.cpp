@@ -460,6 +460,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeMuxTiledHeicP3(
     jint gridRows,
     jint outputWidth,
     jint outputHeight,
+    jint bitDepth,
     jint orientation,
     jstring make,
     jstring model,
@@ -501,7 +502,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeMuxTiledHeicP3(
     in.outputWidth = static_cast<uint32_t>(outputWidth);
     in.outputHeight = static_cast<uint32_t>(outputHeight);
     in.exifOrientation = static_cast<uint16_t>(orientation > 0 ? orientation : 1);
-    in.bitDepth = 10;
+    in.bitDepth = (bitDepth == 8) ? 8 : 10;
     in.exifMeta.make = jstringToStd(env, make);
     in.exifMeta.model = jstringToStd(env, model);
     in.exifMeta.stockName = jstringToStd(env, stockName);

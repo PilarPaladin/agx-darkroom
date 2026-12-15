@@ -222,6 +222,7 @@ object AgxNativeBridge {
         gridRows: Int,
         outputWidth: Int,
         outputHeight: Int,
+        bitDepth: Int,
         orientation: Int,
         make: String,
         model: String,

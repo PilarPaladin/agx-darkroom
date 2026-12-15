@@ -1,5 +1,6 @@
 package com.agxdarkroom.ui.darkroom
 
+import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
@@ -61,7 +62,8 @@ data class DarkroomControlsState(
     val zoomScale: Float = 1.0f,
     val panNormX: Float = 0.5f,
     val panNormY: Float = 0.5f,
-    val mcSeed: Int = 1337
+    val mcSeed: Int = 1337,
+    val heicBitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
 ) {
     fun withClampedValues(): DarkroomControlsState = copy(
         exposureEv = exposureEv.coerceIn(-3.0f, 3.0f),

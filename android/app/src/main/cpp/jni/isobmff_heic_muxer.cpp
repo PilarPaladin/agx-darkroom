@@ -313,13 +313,15 @@ uint8_t exifOrientationToIrotAngle(uint16_t exifOrientation) {
     }
 }
 
-std::vector<uint8_t> makeFtypBox() {
+std::vector<uint8_t> makeFtypBox(uint8_t bitDepth) {
     std::vector<uint8_t> ftypPayload;
     pushFourCC(ftypPayload, "heic");
     pushU32BE(ftypPayload, 0);
     pushFourCC(ftypPayload, "mif1");
     pushFourCC(ftypPayload, "heic");
-    pushFourCC(ftypPayload, "heix");
+    if (bitDepth > 8) {
+        pushFourCC(ftypPayload, "heix");
+    }
     return wrapBox("ftyp", ftypPayload);
 }
 
@@ -451,7 +453,7 @@ HeicMuxResult muxHevcMain10ToDisplayP3Heic(const HeicMuxInput& input) {
     const std::vector<uint8_t> exifItemPayload = buildExifItemPayload(
         input.exifMeta, input.width, input.height, input.exifOrientation, irotAngle);
 
-    const std::vector<uint8_t> ftypBox = makeFtypBox();
+    const std::vector<uint8_t> ftypBox = makeFtypBox(static_cast<uint8_t>(spsInfo.bitDepthLumaMinus8 + 8));
     const std::vector<uint8_t> hdlrBox = makeHdlrPictBox();
 
     std::vector<uint8_t> pitmPayload;
@@ -653,7 +655,7 @@ HeicMuxResult muxTiledHevcMain10ToDisplayP3Heic(const HeicTiledMuxInput& input) 
     const uint16_t totalItems = static_cast<uint16_t>(expectedTiles + 2);
 
     // 1. ftyp & hdlr & pitm
-    const std::vector<uint8_t> ftypBox = makeFtypBox();
+    const std::vector<uint8_t> ftypBox = makeFtypBox(static_cast<uint8_t>(spsInfo.bitDepthLumaMinus8 + 8));
     const std::vector<uint8_t> hdlrBox = makeHdlrPictBox();
 
     std::vector<uint8_t> pitmPayload;
