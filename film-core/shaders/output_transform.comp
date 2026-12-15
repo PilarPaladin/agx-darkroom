@@ -1,0 +1,166 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_ubo.glsl"
+
+// Pass 4: Print / Scanner Tone Curve, Pure Analog CMY Enlarger Filtration,
+// Soft ACEScg -> Display P3 / sRGB Gamut Mapping, Pipeline X-Ray Visualizer,
+// and Multi-Target Output (RGBA8 Display P3, Full-Range 10-bit P010 Display P3, 8-bit sRGB).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) readonly uniform image2D uPass1Work;
+layout(rgba16f, set = 0, binding = 1) readonly uniform image2D uPass2Out;
+layout(rgba16f, set = 0, binding = 2) readonly uniform image2D uPass3Out;
+
+layout(std140, set = 0, binding = 3) uniform FilmStockBlock {
+    FilmStockData stock;
+};
+
+// Packed RGBA8 output (for DISPLAY_RGBA8 and EXPORT_SRGB_RGB8)
+layout(std430, set = 0, binding = 4) writeonly buffer RgbaOutBuffer {
+    uint rgbaOut[];
+};
+
+// Packed P010 Y plane (2 x uint16 per uint32, 10-bit left-aligned << 6)
+layout(std430, set = 0, binding = 5) writeonly buffer P010YOutBuffer {
+    uint p010YOut[];
+};
+
+// Packed P010 UV plane (interleaved Cb16 | (Cr16 << 16), 4:2:0, 10-bit left-aligned << 6)
+layout(std430, set = 0, binding = 6) writeonly buffer P010UVOutBuffer {
+    uint p010UVOut[];
+};
+
+layout(push_constant) uniform OutputPC {
+    uint  workWidth;
+    uint  workHeight;
+    uint  tileOriginX;
+    uint  tileOriginY;
+    uint  tileWidth;
+    uint  tileHeight;
+    uint  outputTarget;   // 0 = DISPLAY_RGBA8 (P3), 1 = EXPORT_P010_P3, 2 = EXPORT_SRGB_RGB8
+    uint  xrayStage;      // 0 = FINAL, 1 = PASS1_LINEAR_RAW, 2 = PASS2_HALATION_MAP, 3 = PASS3_EMULSION_DENSITY
+    uint  wbMode;         // 0 = ASSISTED_STOCK_NATIVE, 1 = PURE_ANALOG_ENLARGER
+    uint  p010StrideY;    // Even width in pixels for P010 Y/UV packing
+    float enlargerC;
+    float enlargerM;
+    float enlargerY;
+} pc;
+
+// Shared workgroup tile cache for race-free 4:2:0 P010 Y packing and 2x2 chroma averaging
+shared vec3 sP3Rgb[16][16];
+shared uint sP010Y[16][16];
+
+vec3 computeDisplayRgb(ivec2 px) {
+    bool isSrgbTarget = (pc.outputTarget == 2u);
+    vec3 targetLinear;
+
+    if (pc.xrayStage == 1u) {
+        // X-Ray Stage 1: Calibrated Linear ACEScg RAW (gentle neutral view roll-off)
+        vec3 rawLin = max(imageLoad(uPass1Work, px).rgb, vec3(0.0));
+        vec3 mapped = rawLin / (rawLin + vec3(0.82));
+        targetLinear = isSrgbTarget ? acescgToSrgb(mapped) : acescgToDisplayP3(mapped);
+    } else if (pc.xrayStage == 2u) {
+        // X-Ray Stage 2: Isolated Back-Reflected Halation Energy Map over subtle scene underlay
+        vec3 p1 = max(imageLoad(uPass1Work, px).rgb, vec3(0.0));
+        vec3 p2 = max(imageLoad(uPass2Out, px).rgb, vec3(0.0));
+        vec3 pureHalation = max(p2 - p1, vec3(0.0));
+        vec3 underlay = (p1 / (p1 + vec3(1.0))) * 0.14;
+        vec3 boosted = pureHalation * 3.5;
+        vec3 vizAces = underlay + boosted / (vec3(1.0) + boosted * 0.35);
+        targetLinear = isSrgbTarget ? acescgToSrgb(vizAces) : acescgToDisplayP3(vizAces);
+    } else if (pc.xrayStage == 3u) {
+        // X-Ray Stage 3: Emulsion Optical Density (visualizes physical negative / slide strip)
+        vec3 dens = imageLoad(uPass3Out, px).rgb;
+        vec3 dSpan = max(stock.hdDMax.rgb - stock.hdDMin.rgb, vec3(0.1));
+        vec3 normD = clamp((dens - stock.hdDMin.rgb) / dSpan, vec3(0.0), vec3(1.2));
+        bool isSlide = stock.stockMeta.z > 0.5;
+        bool isMono = stock.stockMeta.y > 0.5;
+        // Transmittance through film base: negative shows orange mask + inverted dye density
+        vec3 trans = pow(vec3(10.0), -normD * 1.15);
+        if (!isSlide && !isMono) {
+            // Classic C-41 orange mask tint for authentic negative inspection
+            trans *= vec3(1.00, 0.62, 0.34);
+        }
+        targetLinear = clamp(trans, vec3(0.0), vec3(1.0));
+    } else {
+        // FINAL: Print / Scanner transform from Pass 3 Emulsion Density -> Linear ACEScg -> Display
+        vec3 density = imageLoad(uPass3Out, px).rgb;
+        bool pureAnalog = (pc.wbMode == 1u);
+        vec3 cmy = vec3(pc.enlargerC, pc.enlargerM, pc.enlargerY);
+        vec3 printAces = evalPrintLinearAcescg(density, stock, pureAnalog, cmy);
+        targetLinear = isSrgbTarget ? acescgToSrgb(printAces) : acescgToDisplayP3(printAces);
+    }
+
+    vec3 gamutMapped = softGamutMap(targetLinear);
+    return srgbOetf(gamutMapped);
+}
+
+void main() {
+    uvec2 lid = gl_LocalInvocationID.xy;
+    uvec2 gid = gl_GlobalInvocationID.xy;
+
+    bool inTile = (gid.x < pc.tileWidth) && (gid.y < pc.tileHeight);
+    ivec2 px = ivec2(pc.tileOriginX + gid.x, pc.tileOriginY + gid.y);
+    bool inBounds = inTile && (px.x < int(pc.workWidth)) && (px.y < int(pc.workHeight));
+
+    vec3 encodedRgb = vec3(0.0);
+    if (inBounds) {
+        encodedRgb = computeDisplayRgb(px);
+    }
+
+    if (pc.outputTarget == 1u) {
+        // EXPORT_P010_P3: Full-range BT.601 YCbCr (matching ISOBMFF colr nclx primaries=12, transfer=13, matrix=6, full_range=1)
+        // Left-aligned 10-bit P010 (value << 6).
+        sP3Rgb[lid.y][lid.x] = encodedRgb;
+        float yFloat = clamp(dot(encodedRgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+        sP010Y[lid.y][lid.x] = uint(clamp(round(yFloat * 1023.0), 0.0, 1023.0)) << 6u;
+
+        barrier();
+
+        if (!inBounds) {
+            return;
+        }
+
+        // Pack 2 horizontally adjacent Y samples per uint32
+        if ((lid.x & 1u) == 0u) {
+            uint y0 = sP010Y[lid.y][lid.x];
+            uint y1 = ((px.x + 1) < int(pc.workWidth) && (lid.x + 1u) < 16u)
+                ? sP010Y[lid.y][lid.x + 1u]
+                : y0;
+            uint wordIdx = uint(px.y) * (pc.p010StrideY >> 1u) + (uint(px.x) >> 1u);
+            p010YOut[wordIdx] = y0 | (y1 << 16u);
+        }
+
+        // Pack 4:2:0 interleaved Cb/Cr (2x2 box average in Display P3)
+        if (((lid.x & 1u) == 0u) && ((lid.y & 1u) == 0u)) {
+            bool hasRight = (px.x + 1) < int(pc.workWidth) && (lid.x + 1u) < 16u;
+            bool hasDown  = (px.y + 1) < int(pc.workHeight) && (lid.y + 1u) < 16u;
+
+            vec3 c00 = sP3Rgb[lid.y][lid.x];
+            vec3 c10 = hasRight ? sP3Rgb[lid.y][lid.x + 1u] : c00;
+            vec3 c01 = hasDown  ? sP3Rgb[lid.y + 1u][lid.x] : c00;
+            vec3 c11 = (hasRight && hasDown) ? sP3Rgb[lid.y + 1u][lid.x + 1u] : (hasRight ? c10 : c01);
+
+            vec3 avgRgb = 0.25 * (c00 + c10 + c01 + c11);
+            float cbFloat = clamp(-0.168736 * avgRgb.r - 0.331264 * avgRgb.g + 0.500000 * avgRgb.b + 0.5, 0.0, 1.0);
+            float crFloat = clamp( 0.500000 * avgRgb.r - 0.418688 * avgRgb.g - 0.081312 * avgRgb.b + 0.5, 0.0, 1.0);
+
+            uint cb10 = uint(clamp(round(cbFloat * 1023.0), 0.0, 1023.0)) << 6u;
+            uint cr10 = uint(clamp(round(crFloat * 1023.0), 0.0, 1023.0)) << 6u;
+
+            uint uvRow = uint(px.y) >> 1u;
+            uint uvCol = uint(px.x) >> 1u;
+            uint uvWordIdx = uvRow * (pc.p010StrideY >> 1u) + uvCol;
+            p010UVOut[uvWordIdx] = cb10 | (cr10 << 16u);
+        }
+    } else {
+        // DISPLAY_RGBA8 (Display P3) or EXPORT_SRGB_RGB8 (sRGB packed into RGBA8)
+        if (!inBounds) {
+            return;
+        }
+        uint outIdx = uint(px.y) * pc.workWidth + uint(px.x);
+        rgbaOut[outIdx] = packRgba8(encodedRgb);
+    }
+}

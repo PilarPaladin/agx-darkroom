@@ -1,0 +1,92 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_ubo.glsl"
+
+// Pass 3A: Fast Hybrid Analytical Film Emulsion + 3x3 DIR Coupler Inhibition
+// + Resolution-Independent Density-Driven Stochastic Film Grain.
+// Analytical H&D parameters are calibrated against Pass 3B (Monte Carlo) via tools/film-cli.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) readonly uniform image2D uPass2In;
+layout(rgba16f, set = 0, binding = 1) writeonly uniform image2D uPass3Out;
+
+layout(std140, set = 0, binding = 2) uniform FilmStockBlock {
+    FilmStockData stock;
+};
+
+layout(push_constant) uniform HybridPC {
+    uint  width;
+    uint  height;
+    uint  roiOriginX;
+    uint  roiOriginY;
+    float effectiveShortEdge;
+    float userGrainStrength;
+    uint  seed;
+} pc;
+
+// Bilinearly filtered virtual-cell Gaussian noise matching physical crystal pitch
+float sampleVirtualGrain(vec2 virtualPos, uint layerIdx, uint seed) {
+    ivec2 base = ivec2(floor(virtualPos));
+    vec2 f = fract(virtualPos);
+    // Smoothstep interpolation mimics overlapping dye-cloud spatial correlation
+    vec2 u = f * f * (3.0 - 2.0 * f);
+
+    uint s00 = pcgSeed5(uint(base.x),      uint(base.y),      layerIdx, 0u, seed);
+    uint s10 = pcgSeed5(uint(base.x + 1),  uint(base.y),      layerIdx, 0u, seed);
+    uint s01 = pcgSeed5(uint(base.x),      uint(base.y + 1),  layerIdx, 0u, seed);
+    uint s11 = pcgSeed5(uint(base.x + 1),  uint(base.y + 1),  layerIdx, 0u, seed);
+
+    float n00 = sampleNormal2(s00).x;
+    float n10 = sampleNormal2(s10).x;
+    float n01 = sampleNormal2(s01).x;
+    float n11 = sampleNormal2(s11).x;
+
+    // Normalize interpolated variance (~0.5625 for smoothstep bilinear)
+    float interp = mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
+    return interp * 1.3333;
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= int(pc.width) || coord.y >= int(pc.height)) {
+        return;
+    }
+
+    vec3 exposure = max(imageLoad(uPass2In, coord).rgb, vec3(0.0));
+    vec3 density = evalHybridDensityDeterministic(exposure, stock);
+
+    float grainAmp = stock.grainParams.y * pc.userGrainStrength;
+    if (grainAmp > 1e-4) {
+        float pitchPx = max(0.75, stock.grainParams.x * pc.effectiveShortEdge);
+        vec2 virtualPos = (vec2(coord) + vec2(float(pc.roiOriginX), float(pc.roiOriginY))) / pitchPx;
+
+        // Multi-octave micro-crystal + clump structure
+        bool isMono = stock.stockMeta.y > 0.5;
+        vec3 dSpan = max(stock.hdDMax.rgb - stock.hdDMin.rgb, vec3(0.1));
+        vec3 normD = clamp((density - stock.hdDMin.rgb) / dSpan, vec3(0.0), vec3(1.0));
+
+        // Selwyn granularity envelope: peaks in midtones, tapers in D-min fog and D-max saturation
+        float shadowBias = stock.grainParams.z;
+        vec3 selwyn = sqrt(max(normD * (1.0 - (1.0 - shadowBias) * normD) + 0.03, vec3(0.0)));
+
+        if (isMono) {
+            float gFine = sampleVirtualGrain(virtualPos, 0u, pc.seed);
+            float gClump = sampleVirtualGrain(virtualPos * 0.45, 3u, pc.seed ^ 0xA5A5u);
+            float g = 0.68 * gFine + 0.32 * gClump;
+            density += vec3(g * grainAmp * selwyn.x * dSpan.x);
+        } else {
+            float gLum = sampleVirtualGrain(virtualPos, 0u, pc.seed);
+            float gR = sampleVirtualGrain(virtualPos, 1u, pc.seed + 17u);
+            float gG = sampleVirtualGrain(virtualPos, 2u, pc.seed + 31u);
+            float gB = sampleVirtualGrain(virtualPos, 3u, pc.seed + 53u);
+            float chroma = clamp(stock.grainParams.w, 0.0, 1.0);
+            vec3 gVec = mix(vec3(gLum), vec3(gR, gG, gB), chroma);
+            density += gVec * grainAmp * selwyn * dSpan;
+        }
+        density = max(density, stock.hdDMin.rgb);
+    }
+
+    imageStore(uPass3Out, coord, vec4(density, 1.0));
+}

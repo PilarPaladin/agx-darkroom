@@ -1,0 +1,100 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_ubo.glsl"
+
+// Pass 2: Physical Film Halation (Linear Highlight Threshold + Dual-Radius Separable
+// Exponential PSF Scatter + Bottom-Layer Red/Green Back-Reflection Injection).
+// Resolution-independent scatter radii expressed as fraction of effectiveShortEdge.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) readonly uniform image2D uSceneIn;
+layout(rgba16f, set = 0, binding = 1) readonly uniform image2D uTempIn;
+layout(rgba16f, set = 0, binding = 2) writeonly uniform image2D uOut;
+
+layout(std140, set = 0, binding = 3) uniform FilmStockBlock {
+    FilmStockData stock;
+};
+
+layout(push_constant) uniform HalationPC {
+    uint  width;
+    uint  height;
+    uint  passStage;          // 0 = Highlight Extract + Horizontal Scatter, 1 = Vertical Scatter + Inject
+    float effectiveShortEdge; // min(fullW, fullH) for FULL_RES/ROI, min(proxyW, proxyH) for PROXY_2MP
+    float userStrength;       // Darkroom halation slider multiplier [0..2+]
+} pc;
+
+// Evaluates 1D dual-exponential PSF weight at offset d (in pixels)
+float dualExpWeight(float absD, float rInner, float rOuter, float outerW) {
+    float wIn = exp(-absD / max(rInner, 0.5)) / max(2.0 * rInner, 1.0);
+    float wOut = exp(-absD / max(rOuter, 1.0)) / max(2.0 * rOuter, 1.0);
+    return mix(wIn, wOut, outerW);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= int(pc.width) || coord.y >= int(pc.height)) {
+        return;
+    }
+
+    float combinedStrength = pc.userStrength * stock.halationParams.y;
+    if (combinedStrength <= 1e-4) {
+        if (pc.passStage == 1u) {
+            vec3 scene = imageLoad(uSceneIn, coord).rgb;
+            imageStore(uOut, coord, vec4(scene, 1.0));
+        } else {
+            imageStore(uOut, coord, vec4(0.0));
+        }
+        return;
+    }
+
+    float threshold = stock.halationParams.x;
+    float rInner = max(0.8, stock.halationParams.z * pc.effectiveShortEdge);
+    float rOuter = max(1.6, stock.halationParams.w * pc.effectiveShortEdge);
+    float outerW = clamp(stock.halationTint.w, 0.0, 1.0);
+
+    // 3x outer decay length covers >95% of exponential PSF energy; stride dynamically so
+    // tap count stays bounded (<= 48 taps each side) even at 12.5 MP full resolution.
+    float maxRadiusPx = min(rOuter * 3.0, 144.0);
+    const int kMaxHalfTaps = 36;
+    float stepPx = max(1.0, maxRadiusPx / float(kMaxHalfTaps));
+    int halfTaps = min(kMaxHalfTaps, int(ceil(maxRadiusPx / stepPx)));
+
+    vec3 accum = vec3(0.0);
+    float weightSum = 0.0;
+
+    if (pc.passStage == 0u) {
+        // Stage 0: Highlight extraction + Horizontal separable dual-exponential scatter
+        for (int i = -halfTaps; i <= halfTaps; ++i) {
+            float offset = float(i) * stepPx;
+            int sx = clamp(coord.x + int(round(offset)), 0, int(pc.width) - 1);
+            vec3 s = imageLoad(uSceneIn, ivec2(sx, coord.y)).rgb;
+            vec3 excess = max(s - vec3(threshold), vec3(0.0));
+            // Soft knee compression on extreme speculars to keep bloom natural
+            vec3 hl = excess / (vec3(1.0) + excess * 0.18);
+            float w = dualExpWeight(abs(offset), rInner, rOuter, outerW);
+            accum += hl * w;
+            weightSum += w;
+        }
+        vec3 hBlur = accum / max(weightSum, 1e-6);
+        imageStore(uOut, coord, vec4(hBlur, 1.0));
+    } else {
+        // Stage 1: Vertical separable scatter + Back-reflection injection into scene
+        for (int i = -halfTaps; i <= halfTaps; ++i) {
+            float offset = float(i) * stepPx;
+            int sy = clamp(coord.y + int(round(offset)), 0, int(pc.height) - 1);
+            vec3 s = imageLoad(uTempIn, ivec2(coord.x, sy)).rgb;
+            float w = dualExpWeight(abs(offset), rInner, rOuter, outerW);
+            accum += s * w;
+            weightSum += w;
+        }
+        vec3 vBlur = accum / max(weightSum, 1e-6);
+        // Back-reflection through emulsion base primarily excites red & green layers
+        float scatterEnergy = dot(vBlur, vec3(0.45, 0.40, 0.15));
+        vec3 backReflect = mix(vBlur, vec3(scatterEnergy), 0.35) * stock.halationTint.rgb * combinedStrength;
+
+        vec3 scene = imageLoad(uSceneIn, coord).rgb;
+        imageStore(uOut, coord, vec4(max(scene + backReflect, vec3(0.0)), 1.0));
+    }
+}

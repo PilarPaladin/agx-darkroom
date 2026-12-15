@@ -1,0 +1,69 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Utility Pass: Produces either a ~2 MP energy-preserving box-downsampled proxy
+// or an exact 1:1 full-resolution ROI crop from the Pass 1 cached Linear ACEScg buffer.
+// Also applies Darkroom exposureEv scaling so Pass 2 halation threshold responds physically.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) readonly uniform image2D uPass1Full;
+layout(rgba16f, set = 0, binding = 1) writeonly uniform image2D uWorkOut;
+
+layout(push_constant) uniform DownsamplePC {
+    uint fullWidth;
+    uint fullHeight;
+    uint dstWidth;
+    uint dstHeight;
+    uint mode;          // 0 = PROXY_2MP area downsample, 1 = FULL_RES copy, 2 = ROI_TILE_1TO1 crop
+    uint roiX;
+    uint roiY;
+    float exposureScale; // pow(2.0, exposureEv)
+} pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dstWidth || gid.y >= pc.dstHeight) {
+        return;
+    }
+
+    vec3 rgb = vec3(0.0);
+    if (pc.mode == 1u) {
+        // Full-res copy with exposure scale
+        ivec2 src = clamp(ivec2(gid), ivec2(0), ivec2(int(pc.fullWidth) - 1, int(pc.fullHeight) - 1));
+        rgb = imageLoad(uPass1Full, src).rgb;
+    } else if (pc.mode == 2u) {
+        // Exact 1:1 ROI crop
+        ivec2 src = clamp(ivec2(pc.roiX + gid.x, pc.roiY + gid.y),
+                          ivec2(0),
+                          ivec2(int(pc.fullWidth) - 1, int(pc.fullHeight) - 1));
+        rgb = imageLoad(uPass1Full, src).rgb;
+    } else {
+        // Area box filter for ~2 MP interactive Darkroom proxy (prevents highlight aliasing)
+        float scaleX = float(pc.fullWidth) / float(max(pc.dstWidth, 1u));
+        float scaleY = float(pc.fullHeight) / float(max(pc.dstHeight, 1u));
+        int x0 = int(floor(float(gid.x) * scaleX));
+        int y0 = int(floor(float(gid.y) * scaleY));
+        int x1 = max(x0 + 1, int(ceil(float(gid.x + 1u) * scaleX)));
+        int y1 = max(y0 + 1, int(ceil(float(gid.y + 1u) * scaleY)));
+        x1 = min(x1, int(pc.fullWidth));
+        y1 = min(y1, int(pc.fullHeight));
+
+        // Cap sample window per axis to 8 for safety on ultra-high-res inputs
+        int stepX = max(1, (x1 - x0) / 8);
+        int stepY = max(1, (y1 - y0) / 8);
+
+        vec3 accum = vec3(0.0);
+        float count = 0.0;
+        for (int y = y0; y < y1; y += stepY) {
+            for (int x = x0; x < x1; x += stepX) {
+                accum += imageLoad(uPass1Full, ivec2(x, y)).rgb;
+                count += 1.0;
+            }
+        }
+        rgb = accum / max(count, 1.0);
+    }
+
+    rgb = max(rgb * pc.exposureScale, vec3(0.0));
+    imageStore(uWorkOut, ivec2(gid), vec4(rgb, 1.0));
+}

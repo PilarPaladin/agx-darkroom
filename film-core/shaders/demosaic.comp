@@ -1,0 +1,274 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Pass 1: Sensor Calibration, PRE-Demosaic OpcodeList2 GainMap, Malvar-He-Cutler Bayer Demosaic,
+// and Camera Native -> Linear ACEScg (AP1) transform.
+// Supports both 1-channel Bayer CFA U16 and 3-channel LinearRaw RGB16 (Samsung DNG 1.7 JXL).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct GainMapDesc {
+    uvec4 bounds;      // top, left, bottom, right
+    uvec4 layoutInfo;  // plane, planes, rowPitch, colPitch
+    uvec4 gridInfo;    // mapPointsV, mapPointsH, mapPlanes, dataOffset (in floats)
+    vec4  spacing;     // mapSpacingV, mapSpacingH, mapOriginV, mapOriginH
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer RawPixelsBuffer {
+    uint rawPacked[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer GainMapDescBuffer {
+    GainMapDesc gainMaps[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer GainMapDataBuffer {
+    float gainMapValues[];
+};
+
+layout(rgba16f, set = 0, binding = 3) writeonly uniform image2D uPass1Out;
+
+layout(std140, set = 0, binding = 4) uniform Pass1ParamsUBO {
+    uvec4 dims;            // [0] rawWidth, [1] rawHeight, [2] isLinearRaw (0=CFA, 1=LinearRaw), [3] cfaPattern (0=RGGB,1=GRBG,2=GBRG,3=BGGR)
+    uvec4 metaInfo;        // [0] gainMapCount, [1] orientation (1,3,6,8), [2] outWidth, [3] outHeight
+    vec4  blackLevel;      // [0..3] per-CFA phase or R,G,B,G
+    vec4  whiteLevel;      // [0..3] per-CFA phase or R,G,B,G
+    vec4  tempWbGains;     // [0..2] temporary WB gains applied pre-demosaic and undone post-demosaic
+    vec4  camToAcesRow0;   // Camera Native -> Linear ACEScg (AP1) 3x3 row 0
+    vec4  camToAcesRow1;   // row 1
+    vec4  camToAcesRow2;   // row 2
+} uParams;
+
+uint readRawU16(uint index) {
+    uint word = rawPacked[index >> 1u];
+    return ((index & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+}
+
+// Returns Bayer color channel at sensor coordinate (x, y): 0=R, 1=G, 2=B
+uint bayerChannel(int x, int y, uint pattern) {
+    uint px = uint(x & 1);
+    uint py = uint(y & 1);
+    uint idx = (py << 1u) | px;
+    // RGGB: 0->R, 1->G, 2->G, 3->B
+    // GRBG: 0->G, 1->R, 2->B, 3->G
+    // GBRG: 0->G, 1->B, 2->R, 3->G
+    // BGGR: 0->B, 1->G, 2->G, 3->R
+    if (pattern == 0u) return (idx == 0u) ? 0u : ((idx == 3u) ? 2u : 1u);
+    if (pattern == 1u) return (idx == 1u) ? 0u : ((idx == 2u) ? 2u : 1u);
+    if (pattern == 2u) return (idx == 2u) ? 0u : ((idx == 1u) ? 2u : 1u);
+    return (idx == 3u) ? 0u : ((idx == 0u) ? 2u : 1u);
+}
+
+// Returns black/white index [0..3] matching CFA 2x2 quad position
+uint cfaQuadIndex(int x, int y) {
+    return uint(((y & 1) << 1) | (x & 1));
+}
+
+// Evaluates all matching DNG OpcodeList2 GainMaps at raw sensor pixel (row, col, planeIdx)
+float evaluateGainMaps(int row, int col, uint planeIdx) {
+    uint count = uParams.metaInfo.x;
+    if (count == 0u) {
+        return 1.0;
+    }
+
+    float totalGain = 1.0;
+    uint uRow = uint(max(row, 0));
+    uint uCol = uint(max(col, 0));
+
+    for (uint i = 0u; i < count; ++i) {
+        GainMapDesc gm = gainMaps[i];
+        uint top = gm.bounds.x;
+        uint left = gm.bounds.y;
+        uint bottom = gm.bounds.z;
+        uint right = gm.bounds.w;
+
+        if (uRow < top || uRow >= bottom || uCol < left || uCol >= right) {
+            continue;
+        }
+        uint gmPlane = gm.layoutInfo.x;
+        uint gmPlanes = gm.layoutInfo.y;
+        uint rowPitch = max(gm.layoutInfo.z, 1u);
+        uint colPitch = max(gm.layoutInfo.w, 1u);
+
+        if (planeIdx < gmPlane || planeIdx >= gmPlane + gmPlanes) {
+            continue;
+        }
+        if (((uRow - top) % rowPitch) != 0u || ((uCol - left) % colPitch) != 0u) {
+            continue;
+        }
+
+        uint ptsV = max(gm.gridInfo.x, 1u);
+        uint ptsH = max(gm.gridInfo.y, 1u);
+        uint mapPlanes = max(gm.gridInfo.z, 1u);
+        uint dataOffset = gm.gridInfo.w;
+
+        uint relPlane = min(planeIdx - gmPlane, mapPlanes - 1u);
+        if (ptsV == 1u && ptsH == 1u) {
+            totalGain *= gainMapValues[dataOffset + relPlane];
+            continue;
+        }
+
+        float denomV = float(max(bottom - top, 1u));
+        float denomH = float(max(right - left, 1u));
+        float normV = float(uRow - top) / denomV;
+        float normH = float(uCol - left) / denomH;
+
+        float spacingV = max(gm.spacing.x, 1e-6);
+        float spacingH = max(gm.spacing.y, 1e-6);
+        float originV = gm.spacing.z;
+        float originH = gm.spacing.w;
+
+        float fV = clamp((normV - originV) / spacingV, 0.0, float(ptsV - 1u));
+        float fH = clamp((normH - originH) / spacingH, 0.0, float(ptsH - 1u));
+
+        uint v0 = uint(floor(fV));
+        uint h0 = uint(floor(fH));
+        uint v1 = min(v0 + 1u, ptsV - 1u);
+        uint h1 = min(h0 + 1u, ptsH - 1u);
+        float tv = fV - float(v0);
+        float th = fH - float(h0);
+
+        float g00 = gainMapValues[dataOffset + ((v0 * ptsH + h0) * mapPlanes + relPlane)];
+        float g01 = gainMapValues[dataOffset + ((v0 * ptsH + h1) * mapPlanes + relPlane)];
+        float g10 = gainMapValues[dataOffset + ((v1 * ptsH + h0) * mapPlanes + relPlane)];
+        float g11 = gainMapValues[dataOffset + ((v1 * ptsH + h1) * mapPlanes + relPlane)];
+
+        float g0 = mix(g00, g01, th);
+        float g1 = mix(g10, g11, th);
+        totalGain *= mix(g0, g1, tv);
+    }
+
+    return totalGain;
+}
+
+// Reads normalized, PRE-demosaic GainMap-corrected, temp-WB-scaled Bayer sample
+float sampleBayerCalibrated(int x, int y) {
+    int cx = clamp(x, 0, int(uParams.dims.x) - 1);
+    int cy = clamp(y, 0, int(uParams.dims.y) - 1);
+    uint rawVal = readRawU16(uint(cy) * uParams.dims.x + uint(cx));
+
+    uint qIdx = cfaQuadIndex(cx, cy);
+    float blk = uParams.blackLevel[qIdx];
+    float wht = max(uParams.whiteLevel[qIdx], blk + 1.0);
+    float norm = max((float(rawVal) - blk) / (wht - blk), 0.0);
+
+    // Mandatory DNG invariant: OpcodeList2 GainMap applied PRE-demosaic!
+    norm *= evaluateGainMaps(cy, cx, 0u);
+
+    // Apply temporary WB gains prior to interpolation to minimize zipper/color fringing
+    uint ch = bayerChannel(cx, cy, uParams.dims.w);
+    return norm * uParams.tempWbGains[ch];
+}
+
+// Malvar-He-Cutler 5x5 high-quality linear Bayer demosaicing
+vec3 demosaicMalvarHeCutler(int x, int y) {
+    uint pat = uParams.dims.w;
+    uint centerCh = bayerChannel(x, y, pat);
+
+    float c00 = sampleBayerCalibrated(x, y);
+
+    float n1 = sampleBayerCalibrated(x, y - 1);
+    float s1 = sampleBayerCalibrated(x, y + 1);
+    float w1 = sampleBayerCalibrated(x - 1, y);
+    float e1 = sampleBayerCalibrated(x + 1, y);
+
+    float n2 = sampleBayerCalibrated(x, y - 2);
+    float s2 = sampleBayerCalibrated(x, y + 2);
+    float w2 = sampleBayerCalibrated(x - 2, y);
+    float e2 = sampleBayerCalibrated(x + 2, y);
+
+    float nw = sampleBayerCalibrated(x - 1, y - 1);
+    float ne = sampleBayerCalibrated(x + 1, y - 1);
+    float sw = sampleBayerCalibrated(x - 1, y + 1);
+    float se = sampleBayerCalibrated(x + 1, y + 1);
+
+    vec3 rgb;
+    if (centerCh == 0u || centerCh == 2u) {
+        // Center is R or B
+        float g = (4.0 * c00 + 2.0 * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125;
+        float opp = (6.0 * c00 + 2.0 * (nw + ne + sw + se) - 1.5 * (n2 + s2 + w2 + e2)) * 0.125;
+        if (centerCh == 0u) {
+            rgb = vec3(c00, g, opp);
+        } else {
+            rgb = vec3(opp, g, c00);
+        }
+    } else {
+        // Center is G; check whether horizontal neighbors are R or B
+        uint horizCh = bayerChannel(x + 1, y, pat);
+        float hVal = (5.0 * c00 + 4.0 * (w1 + e1) - (nw + ne + sw + se + w2 + e2) + 0.5 * (n2 + s2)) * 0.125;
+        float vVal = (5.0 * c00 + 4.0 * (n1 + s1) - (nw + ne + sw + se + n2 + s2) + 0.5 * (w2 + e2)) * 0.125;
+        if (horizCh == 0u) {
+            rgb = vec3(hVal, c00, vVal);
+        } else {
+            rgb = vec3(vVal, c00, hVal);
+        }
+    }
+
+    // Undo temporary WB gains cleanly before Camera -> ACEScg color matrix
+    vec3 invTempWb = 1.0 / max(uParams.tempWbGains.rgb, vec3(1e-4));
+    return max(rgb, vec3(0.0)) * invTempWb;
+}
+
+// Maps output upright coordinates -> raw sensor coordinates based on TIFF Orientation
+ivec2 mapOrientationToRaw(ivec2 outCoord) {
+    uint orient = uParams.metaInfo.y;
+    int rawW = int(uParams.dims.x);
+    int rawH = int(uParams.dims.y);
+    if (orient == 6u) {
+        // 90 deg CW: out(x, y) comes from raw(y, rawH - 1 - x)
+        return ivec2(outCoord.y, rawH - 1 - outCoord.x);
+    }
+    if (orient == 8u) {
+        // 90 deg CCW: out(x, y) comes from raw(rawW - 1 - y, x)
+        return ivec2(rawW - 1 - outCoord.y, outCoord.x);
+    }
+    if (orient == 3u) {
+        // 180 deg
+        return ivec2(rawW - 1 - outCoord.x, rawH - 1 - outCoord.y);
+    }
+    return outCoord;
+}
+
+void main() {
+    ivec2 outCoord = ivec2(gl_GlobalInvocationID.xy);
+    if (outCoord.x >= int(uParams.metaInfo.z) || outCoord.y >= int(uParams.metaInfo.w)) {
+        return;
+    }
+
+    ivec2 rawCoord = mapOrientationToRaw(outCoord);
+    rawCoord = clamp(rawCoord, ivec2(0), ivec2(int(uParams.dims.x) - 1, int(uParams.dims.y) - 1));
+
+    vec3 camRgb;
+    if (uParams.dims.z == 0u) {
+        // 1-channel Bayer CFA U16 path
+        camRgb = demosaicMalvarHeCutler(rawCoord.x, rawCoord.y);
+    } else {
+        // 3-channel LinearRaw RGB16 path (Samsung DNG 1.7 JPEG-XL): bypass demosaic
+        uint baseIdx = (uint(rawCoord.y) * uParams.dims.x + uint(rawCoord.x)) * 3u;
+        vec3 rawVals = vec3(
+            float(readRawU16(baseIdx + 0u)),
+            float(readRawU16(baseIdx + 1u)),
+            float(readRawU16(baseIdx + 2u))
+        );
+        vec3 blk = uParams.blackLevel.rgb;
+        vec3 wht = max(uParams.whiteLevel.rgb, blk + vec3(1.0));
+        camRgb = max((rawVals - blk) / (wht - blk), vec3(0.0));
+
+        // Apply PRE-demosaic OpcodeList2 GainMaps per plane (R=0, G=1, B=2)
+        camRgb.r *= evaluateGainMaps(rawCoord.y, rawCoord.x, 0u);
+        camRgb.g *= evaluateGainMaps(rawCoord.y, rawCoord.x, 1u);
+        camRgb.b *= evaluateGainMaps(rawCoord.y, rawCoord.x, 2u);
+    }
+
+    // Camera Native -> Linear ACEScg (AP1)
+    vec3 acescg = vec3(
+        dot(uParams.camToAcesRow0.rgb, camRgb),
+        dot(uParams.camToAcesRow1.rgb, camRgb),
+        dot(uParams.camToAcesRow2.rgb, camRgb)
+    );
+
+    // Clamp tiny negative matrix noise ONLY after transforming into wide-gamut ACEScg
+    acescg = max(acescg, vec3(0.0));
+
+    imageStore(uPass1Out, outCoord, vec4(acescg, 1.0));
+}
