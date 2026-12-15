@@ -104,16 +104,15 @@ std::array<float, 3> evalHybridDensity(float exposure, const FilmStockUBO& ubo) 
     return applyDir(dRaw, ubo);
 }
 
-// Mirrors Pass 3B (emulsion_montecarlo.comp) 3x3 neighborhood crystal simulation on a uniform exposure patch
+// Mirrors Pass 3B (emulsion_montecarlo.comp) weight-normalized 3x3 overlapping dye-cloud simulation
 std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo, uint32_t patchSize, uint32_t seed) {
     const bool isMono = ubo.stockMeta[1] > 0.5f;
     const bool isSlide = ubo.stockMeta[2] > 0.5f;
-    const int crystalsPerCell = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[0])), 1, 16);
+    const int crystalsPerCell = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[0])), 4, 48);
     const float logRMean = ubo.mcCrystalParams[1];
     const float logRSigma = ubo.mcCrystalParams[2];
     const float latentThresh = std::max(ubo.mcCrystalParams[3], 1.0f);
     const float dyeCloudScale = std::max(ubo.mcSensitivity[3], 0.5f);
-    const float invCrystals = 1.0f / static_cast<float>(crystalsPerCell);
 
     const uint32_t layerCount = isMono ? 1u : 3u;
     std::array<double, 3> sumD{0.0, 0.0, 0.0};
@@ -126,10 +125,11 @@ std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo
             const int baseCx = static_cast<int>(std::floor(vx));
             const int baseCy = static_cast<int>(std::floor(vy));
 
-            std::array<float, 3> devFrac{0.f, 0.f, 0.f};
+            std::array<float, 3> dyeFrac{0.f, 0.f, 0.f};
             for (uint32_t layer = 0; layer < layerCount; ++layer) {
                 const float sensitivity = ubo.mcSensitivity[layer];
-                float accum = 0.0f;
+                float devWeight = 0.0f;
+                float totalWeight = 0.0f;
 
                 for (int dy = -1; dy <= 1; ++dy) {
                     for (int dx = -1; dx <= 1; ++dx) {
@@ -149,38 +149,41 @@ std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo
                             const float ry = static_cast<float>(cy) + uy;
 
                             const float radius = std::exp(logRMean + logRSigma * sampleNormal(rng));
-                            const float sigma = std::clamp(radius * dyeCloudScale, 0.14f, 0.48f);
+                            const float sigma = std::clamp(radius * dyeCloudScale, 0.42f, 0.95f);
                             const float sigma2 = sigma * sigma;
 
                             const float ddx = vx - rx;
                             const float ddy = vy - ry;
                             const float dist2 = ddx * ddx + ddy * ddy;
-                            if (dist2 > 12.25f * sigma2) {
+                            if (dist2 > 9.0f * sigma2) {
                                 continue;
                             }
 
-                            const float lambda = exposure * sensitivity * (radius * radius);
+                            const float captureArea = radius * radius;
+                            const float w = captureArea * std::exp(-0.5f * dist2 / sigma2);
+                            totalWeight += w;
+
+                            const float lambda = exposure * sensitivity * captureArea;
                             const uint32_t photons = samplePoisson(lambda, rng);
                             const bool formsDye = isSlide
                                 ? (static_cast<float>(photons) < latentThresh)
                                 : (static_cast<float>(photons) >= latentThresh);
                             if (formsDye) {
-                                const float gauss = (kInvTwoPi / sigma2) * std::exp(-0.5f * dist2 / sigma2);
-                                accum += gauss * invCrystals;
+                                devWeight += w;
                             }
                         }
                     }
                 }
-                devFrac[layer] = accum;
+                dyeFrac[layer] = devWeight / std::max(totalWeight, 1e-5f);
             }
             if (isMono) {
-                devFrac[1] = devFrac[0];
-                devFrac[2] = devFrac[0];
+                dyeFrac[1] = dyeFrac[0];
+                dyeFrac[2] = dyeFrac[0];
             }
 
             std::array<float, 3> dRaw{};
             for (int c = 0; c < 3; ++c) {
-                dRaw[c] = ubo.hdDMin[c] + ubo.mcLayerDMax[c] * std::clamp(devFrac[c], 0.0f, 1.35f);
+                dRaw[c] = ubo.hdDMin[c] + ubo.mcLayerDMax[c] * std::clamp(dyeFrac[c], 0.0f, 1.0f);
             }
             const auto dFinal = applyDir(dRaw, ubo);
             sumD[0] += dFinal[0];

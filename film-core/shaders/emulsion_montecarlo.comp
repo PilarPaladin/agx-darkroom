@@ -44,15 +44,15 @@ float simulateLayerMcFraction(
     bool isMono,
     bool isSlide
 ) {
-    int crystalsPerCell = clamp(int(round(stock.mcCrystalParams.x)), 1, 16);
+    int crystalsPerCell = clamp(int(round(stock.mcCrystalParams.x)), 4, 48);
     float logRMean = stock.mcCrystalParams.y;
     float logRSigma = stock.mcCrystalParams.z;
     float latentThresh = max(stock.mcCrystalParams.w, 1.0);
     float sensitivity = stock.mcSensitivity[layerIdx];
     float dyeCloudScale = max(stock.mcSensitivity.w, 0.5);
-    float invCrystals = 1.0 / float(crystalsPerCell);
 
-    float accum = 0.0;
+    float devWeight = 0.0;
+    float totalWeight = 0.0;
 
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
@@ -72,18 +72,23 @@ float simulateLayerMcFraction(
                 float uy = pcgFloat01(rng);
                 vec2 crystalPos = vec2(cell) + vec2(ux, uy);
 
-                // Log-normal silver halide crystal radius
+                // Log-normal silver halide crystal radius and smooth overlapping Gaussian dye cloud
                 vec2 norm2 = sampleNormal2(rng);
                 float radius = exp(logRMean + logRSigma * norm2.x);
-                float sigma = clamp(radius * dyeCloudScale, 0.14, 0.48);
+                float sigma = clamp(radius * dyeCloudScale, 0.42, 0.95);
+                float sigma2 = sigma * sigma;
 
-                // Early distance cull outside 3.5-sigma dye cloud footprint
+                // Early distance cull outside 3.0-sigma dye cloud footprint
                 vec2 diff = virtualPos - crystalPos;
                 float dist2 = dot(diff, diff);
-                float sigma2 = sigma * sigma;
-                if (dist2 > 12.25 * sigma2) {
+                if (dist2 > 9.0 * sigma2) {
                     continue;
                 }
+
+                // Weight-normalized physical dye mass proportional to crystal area (r^2)
+                float captureArea = radius * radius;
+                float w = captureArea * exp(-0.5 * dist2 / sigma2);
+                totalWeight += w;
 
                 // Sample local exposure at the crystal's physical image position
                 vec2 crystalWorkPos = crystalPos * cellPitchPx - vec2(float(pc.roiOriginX), float(pc.roiOriginY));
@@ -98,7 +103,6 @@ float simulateLayerMcFraction(
                     : localExp[layerIdx];
 
                 // Poisson photon arrivals proportional to crystal capture area (r^2)
-                float captureArea = radius * radius;
                 float lambda = eLayer * sensitivity * captureArea;
                 uint photons = samplePoisson(lambda, rng);
 
@@ -109,15 +113,13 @@ float simulateLayerMcFraction(
                     : (float(photons) >= latentThresh);
 
                 if (formsDye) {
-                    // Normalized 2D Gaussian overlapping dye cloud (integrates to 1.0 over R^2)
-                    float gauss = (0.15915494 / sigma2) * exp(-0.5 * dist2 / sigma2);
-                    accum += gauss * invCrystals;
+                    devWeight += w;
                 }
             }
         }
     }
 
-    return accum;
+    return devWeight / max(totalWeight, 1e-5);
 }
 
 void main() {
@@ -131,7 +133,8 @@ void main() {
         return;
     }
 
-    float cellPitchPx = max(0.75, stock.grainParams.x * pc.effectiveShortEdge);
+    // Anti-aliased organic grain pitch: dye clouds span ~1.5-2.5 px FWHM (no sub-pixel aliasing)
+    float cellPitchPx = max(1.35, stock.grainParams.x * pc.effectiveShortEdge);
     vec2 virtualPos = (vec2(px) + vec2(float(pc.roiOriginX), float(pc.roiOriginY))) / cellPitchPx;
     ivec2 baseCell = ivec2(floor(virtualPos));
 
@@ -150,17 +153,28 @@ void main() {
         );
     }
 
-    // Allow user grain slider to attenuate/amplify MC stochastic variance around Hybrid mean
-    // while keeping userGrainStrength == 1.0 strictly 100% pure Monte Carlo.
-    if (abs(pc.userGrainStrength - 1.0) > 1e-3) {
+    // Physical proxy aperture-area averaging (full-res >= 2500px and 1:1 ROI remain 1.0 unattenuated)
+    float apertureScale = (pc.effectiveShortEdge < 2500.0)
+        ? sqrt(clamp(pc.effectiveShortEdge / 3000.0, 0.35, 1.0))
+        : 1.0;
+    float effectiveGrain = pc.userGrainStrength * apertureScale;
+
+    if (!isMono) {
+        // Zero-mean dye-cloud luminance/chroma coupling preserves exact H&D mean while preventing
+        // artificial magenta/green digital chroma snow on C-41/E-6 stocks.
         vec3 centerExp = max(imageLoad(uPass2In, px).rgb, vec3(0.0));
-        vec3 refDensity = evalHybridDensityDeterministic(centerExp, stock);
-        vec3 dSpan = max(stock.hdDMax.rgb - stock.hdDMin.rgb, vec3(0.1));
-        vec3 refResp = clamp((refDensity - stock.hdDMin.rgb) / dSpan, vec3(0.0), vec3(1.0));
-        dyeFrac = max(mix(refResp, dyeFrac, pc.userGrainStrength), vec3(0.0));
+        vec3 refResp = evalHybridRawFraction(centerExp, stock);
+        vec3 delta = (dyeFrac - refResp) * effectiveGrain;
+        float dLuma = dot(delta, vec3(0.25, 0.55, 0.20));
+        float chromaCoupling = clamp(stock.grainParams.w, 0.35, 1.0);
+        dyeFrac = clamp(refResp + mix(vec3(dLuma), delta, chromaCoupling), vec3(0.0), vec3(1.0));
+    } else if (abs(effectiveGrain - 1.0) > 1e-3) {
+        vec3 centerExp = max(imageLoad(uPass2In, px).rgb, vec3(0.0));
+        vec3 refResp = evalHybridRawFraction(centerExp, stock);
+        dyeFrac = clamp(mix(refResp, dyeFrac, effectiveGrain), vec3(0.0), vec3(1.0));
     }
 
-    vec3 dRaw = stock.hdDMin.rgb + stock.mcLayerDMax.rgb * clamp(dyeFrac, vec3(0.0), vec3(1.35));
+    vec3 dRaw = stock.hdDMin.rgb + stock.mcLayerDMax.rgb * clamp(dyeFrac, vec3(0.0), vec3(1.0));
 
     // Shared 3x3 DIR coupler inhibition matrix across developed C/M/Y dye densities
     vec3 finalDensity = applyDirCoupling(dRaw, stock);

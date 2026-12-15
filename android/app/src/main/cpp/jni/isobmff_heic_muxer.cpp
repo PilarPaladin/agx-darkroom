@@ -168,7 +168,7 @@ struct HevcSpsInfo {
     uint8_t generalProfileIdc = 2; // Main10
     uint32_t generalProfileCompatibilityFlags = 0x20000000u;
     std::array<uint8_t, 6> generalConstraintIndicatorFlags{0xB0, 0x00, 0x00, 0x00, 0x00, 0x00};
-    uint8_t generalLevelIdc = 153; // Level 5.1
+    uint8_t generalLevelIdc = 120; // Level 4.0 default for 512x512 tiles
     uint8_t chromaFormatIdc = 1;   // 4:2:0
     uint8_t bitDepthLumaMinus8 = 2;   // 10-bit
     uint8_t bitDepthChromaMinus8 = 2; // 10-bit
@@ -313,6 +313,92 @@ uint8_t exifOrientationToIrotAngle(uint16_t exifOrientation) {
     }
 }
 
+std::vector<uint8_t> makeFtypBox() {
+    std::vector<uint8_t> ftypPayload;
+    pushFourCC(ftypPayload, "heic");
+    pushU32BE(ftypPayload, 0);
+    pushFourCC(ftypPayload, "mif1");
+    pushFourCC(ftypPayload, "heic");
+    pushFourCC(ftypPayload, "heix");
+    return wrapBox("ftyp", ftypPayload);
+}
+
+std::vector<uint8_t> makeHdlrPictBox() {
+    std::vector<uint8_t> hdlrPayload;
+    pushU32BE(hdlrPayload, 0); // pre_defined
+    pushFourCC(hdlrPayload, "pict");
+    pushU32BE(hdlrPayload, 0);
+    pushU32BE(hdlrPayload, 0);
+    pushU32BE(hdlrPayload, 0);
+    pushU8(hdlrPayload, 0);    // empty NUL-terminated name
+    return wrapFullBox("hdlr", 0, 0, hdlrPayload);
+}
+
+std::vector<uint8_t> makeInfeV2(uint16_t itemId, uint32_t flags, const char itemType[4], const char* name) {
+    std::vector<uint8_t> p;
+    pushU16BE(p, itemId);
+    pushU16BE(p, 0); // protection index
+    pushFourCC(p, itemType);
+    while (*name) {
+        pushU8(p, static_cast<uint8_t>(*name++));
+    }
+    pushU8(p, 0);
+    return wrapFullBox("infe", 2, flags, p);
+}
+
+std::vector<uint8_t> makeIspeBox(uint32_t width, uint32_t height) {
+    std::vector<uint8_t> ispePayload;
+    pushU32BE(ispePayload, width);
+    pushU32BE(ispePayload, height);
+    return wrapFullBox("ispe", 0, 0, ispePayload);
+}
+
+std::vector<uint8_t> makePixiBox(uint8_t bitDepth) {
+    std::vector<uint8_t> pixiPayload = {3, bitDepth, bitDepth, bitDepth};
+    return wrapFullBox("pixi", 0, 0, pixiPayload);
+}
+
+std::vector<uint8_t> makeColrProfBox(const std::vector<uint8_t>& icc) {
+    std::vector<uint8_t> payload;
+    payload.reserve(4 + icc.size());
+    pushFourCC(payload, "prof");
+    payload.insert(payload.end(), icc.begin(), icc.end());
+    return wrapBox("colr", payload);
+}
+
+std::vector<uint8_t> makeColrNclxDisplayP3Box() {
+    std::vector<uint8_t> payload;
+    pushFourCC(payload, "nclx");
+    pushU16BE(payload, 12);   // Display P3 (SMPTE EG 432-1)
+    pushU16BE(payload, 13);   // sRGB / IEC 61966-2-1 transfer
+    pushU16BE(payload, 6);    // BT.601 matrix (matches Vulkan Pass 4 P010)
+    pushU8(payload, 0x80u);   // full_range_flag = 1
+    return wrapBox("colr", payload);
+}
+
+std::vector<uint8_t> buildExifItemPayload(
+    const ExifExportMeta& srcMeta,
+    uint32_t width,
+    uint32_t height,
+    uint16_t exifOrientation,
+    uint8_t irotAngle) {
+
+    ExifExportMeta exifMeta = srcMeta;
+    exifMeta.width = width;
+    exifMeta.height = height;
+    exifMeta.isSrgbColorSpace = false; // Display P3 -> Exif ColorSpace = 65535 (Uncalibrated)
+    // When irot rotates the HEIF item, write Orientation=1 in EXIF to avoid double-rotation.
+    exifMeta.orientation = (irotAngle != 0) ? 1 : exifOrientation;
+
+    const std::vector<uint8_t> exifTiff = buildExifTiffPayload(exifMeta);
+    // ISO/IEC 23008-12 Exif item payload = 4-byte exif_tiff_header_offset (0) + TIFF header
+    std::vector<uint8_t> exifItemPayload;
+    exifItemPayload.reserve(4 + exifTiff.size());
+    pushU32BE(exifItemPayload, 0);
+    exifItemPayload.insert(exifItemPayload.end(), exifTiff.begin(), exifTiff.end());
+    return exifItemPayload;
+}
+
 } // namespace
 
 HeicMuxResult muxHevcMain10ToDisplayP3Heic(const HeicMuxInput& input) {
@@ -343,7 +429,6 @@ HeicMuxResult muxHevcMain10ToDisplayP3Heic(const HeicMuxInput& input) {
         } else if (nalu.type == 34) {
             if (ppsList.empty()) ppsList.push_back(nalu.data);
         } else if (nalu.type <= 31 || nalu.type == 39 || nalu.type == 40) {
-            // VCL slice NALUs + SEI: write as 4-byte length-prefixed HVCC sample
             pushU32BE(hvccFrameData, static_cast<uint32_t>(nalu.data.size()));
             hvccFrameData.insert(hvccFrameData.end(), nalu.data.begin(), nalu.data.end());
         }
@@ -361,133 +446,55 @@ HeicMuxResult muxHevcMain10ToDisplayP3Heic(const HeicMuxInput& input) {
     HevcSpsInfo spsInfo;
     parseHevcSps(spsList.front(), input.bitDepth, spsInfo);
 
-    // Build canonical Display P3 ICC profile & EXIF TIFF payload
     const std::vector<uint8_t> displayP3Icc = buildDisplayP3IccProfile();
     const uint8_t irotAngle = exifOrientationToIrotAngle(input.exifOrientation);
+    const std::vector<uint8_t> exifItemPayload = buildExifItemPayload(
+        input.exifMeta, input.width, input.height, input.exifOrientation, irotAngle);
 
-    ExifExportMeta exifMeta = input.exifMeta;
-    exifMeta.width = input.width;
-    exifMeta.height = input.height;
-    exifMeta.isSrgbColorSpace = false; // Display P3 -> Exif ColorSpace = 65535 (Uncalibrated)
-    // When irot rotates the HEIF item, write Orientation=1 in EXIF to avoid double-rotation.
-    exifMeta.orientation = (irotAngle != 0) ? 1 : input.exifOrientation;
+    const std::vector<uint8_t> ftypBox = makeFtypBox();
+    const std::vector<uint8_t> hdlrBox = makeHdlrPictBox();
 
-    const std::vector<uint8_t> exifTiff = buildExifTiffPayload(exifMeta);
-    // ISO/IEC 23008-12 Exif item payload = 4-byte exif_tiff_header_offset (0) + TIFF header
-    std::vector<uint8_t> exifItemPayload;
-    exifItemPayload.reserve(4 + exifTiff.size());
-    pushU32BE(exifItemPayload, 0);
-    exifItemPayload.insert(exifItemPayload.end(), exifTiff.begin(), exifTiff.end());
-
-    // 1. ftyp box
-    std::vector<uint8_t> ftypPayload;
-    pushFourCC(ftypPayload, "heic");
-    pushU32BE(ftypPayload, 0);
-    pushFourCC(ftypPayload, "mif1");
-    pushFourCC(ftypPayload, "heic");
-    pushFourCC(ftypPayload, "heix");
-    const std::vector<uint8_t> ftypBox = wrapBox("ftyp", ftypPayload);
-
-    // 2. hdlr box (pict)
-    std::vector<uint8_t> hdlrPayload;
-    pushU32BE(hdlrPayload, 0); // pre_defined
-    pushFourCC(hdlrPayload, "pict");
-    pushU32BE(hdlrPayload, 0);
-    pushU32BE(hdlrPayload, 0);
-    pushU32BE(hdlrPayload, 0);
-    pushU8(hdlrPayload, 0);    // empty NUL-terminated name
-    const std::vector<uint8_t> hdlrBox = wrapFullBox("hdlr", 0, 0, hdlrPayload);
-
-    // 3. pitm box (primary item ID = 1)
     std::vector<uint8_t> pitmPayload;
     pushU16BE(pitmPayload, 1);
     const std::vector<uint8_t> pitmBox = wrapFullBox("pitm", 0, 0, pitmPayload);
 
-    // 4. iinf box (item 1 = hvc1 image, item 2 = Exif)
-    auto makeInfeV2 = [](uint16_t itemId, const char itemType[4], const char* name) {
-        std::vector<uint8_t> p;
-        pushU16BE(p, itemId);
-        pushU16BE(p, 0); // protection index
-        pushFourCC(p, itemType);
-        while (*name) {
-            pushU8(p, static_cast<uint8_t>(*name++));
-        }
-        pushU8(p, 0);
-        return wrapFullBox("infe", 2, 0, p);
-    };
     std::vector<uint8_t> iinfPayload;
-    pushU16BE(iinfPayload, 2); // entry_count = 2
-    const auto infe1 = makeInfeV2(1, "hvc1", "Image");
-    const auto infe2 = makeInfeV2(2, "Exif", "Exif");
+    pushU16BE(iinfPayload, 2);
+    const auto infe1 = makeInfeV2(1, 0, "hvc1", "Image");
+    const auto infe2 = makeInfeV2(2, 0, "Exif", "Exif");
     iinfPayload.insert(iinfPayload.end(), infe1.begin(), infe1.end());
     iinfPayload.insert(iinfPayload.end(), infe2.begin(), infe2.end());
     const std::vector<uint8_t> iinfBox = wrapFullBox("iinf", 0, 0, iinfPayload);
 
-    // 5. iref box (cdsc: item 2 Exif describes item 1 hvc1)
     std::vector<uint8_t> cdscPayload;
-    pushU16BE(cdscPayload, 2); // from_item_ID = 2 (Exif)
-    pushU16BE(cdscPayload, 1); // reference_count = 1
-    pushU16BE(cdscPayload, 1); // to_item_ID = 1 (hvc1)
+    pushU16BE(cdscPayload, 2);
+    pushU16BE(cdscPayload, 1);
+    pushU16BE(cdscPayload, 1);
     const std::vector<uint8_t> irefBox = wrapFullBox("iref", 0, 0, wrapBox("cdsc", cdscPayload));
 
-    // 6. iprp -> ipco + ipma
     std::vector<uint8_t> ipcoPayload;
-    std::vector<std::pair<uint8_t, bool>> propAssocs; // (1-based index, essential)
-
+    std::vector<std::pair<uint8_t, bool>> propAssocs;
     auto addProp = [&](const std::vector<uint8_t>& propBox, bool essential) {
         ipcoPayload.insert(ipcoPayload.end(), propBox.begin(), propBox.end());
         propAssocs.emplace_back(static_cast<uint8_t>(propAssocs.size() + 1), essential);
     };
 
-    // Prop 1: hvcC (essential)
+    const uint8_t bd = static_cast<uint8_t>(spsInfo.bitDepthLumaMinus8 + 8);
     addProp(buildHvcCBox(spsInfo, vpsList, spsList, ppsList), true);
-
-    // Prop 2: ispe (essential)
-    {
-        std::vector<uint8_t> ispePayload;
-        pushU32BE(ispePayload, input.width);
-        pushU32BE(ispePayload, input.height);
-        addProp(wrapFullBox("ispe", 0, 0, ispePayload), true);
-    }
-
-    // Prop 3: pixi (10-10-10 bits)
-    {
-        const uint8_t bd = static_cast<uint8_t>(spsInfo.bitDepthLumaMinus8 + 8);
-        std::vector<uint8_t> pixiPayload = {3, bd, bd, bd};
-        addProp(wrapFullBox("pixi", 0, 0, pixiPayload), false);
-    }
-
-    // Prop 4: colr ('prof' — canonical Display P3 ICC profile)
-    {
-        std::vector<uint8_t> colrProfPayload;
-        colrProfPayload.reserve(4 + displayP3Icc.size());
-        pushFourCC(colrProfPayload, "prof");
-        colrProfPayload.insert(colrProfPayload.end(), displayP3Icc.begin(), displayP3Icc.end());
-        addProp(wrapBox("colr", colrProfPayload), false);
-    }
-
-    // Prop 5: colr ('nclx' — primaries=12 Display P3, transfer=13 sRGB, matrix=6 BT.601, full_range=1)
-    {
-        std::vector<uint8_t> colrNclxPayload;
-        pushFourCC(colrNclxPayload, "nclx");
-        pushU16BE(colrNclxPayload, 12);   // Display P3 (SMPTE EG 432-1)
-        pushU16BE(colrNclxPayload, 13);   // sRGB / IEC 61966-2-1 transfer
-        pushU16BE(colrNclxPayload, 6);    // BT.601 matrix (matches Vulkan Pass 4 P010)
-        pushU8(colrNclxPayload, 0x80u);   // full_range_flag = 1
-        addProp(wrapBox("colr", colrNclxPayload), false);
-    }
-
-    // Prop 6 (optional): irot (essential)
+    // ISO/IEC 23008-12 §6.5.3.1: ispe MUST have essential = false
+    addProp(makeIspeBox(input.width, input.height), false);
+    addProp(makePixiBox(bd), false);
+    addProp(makeColrProfBox(displayP3Icc), false);
+    addProp(makeColrNclxDisplayP3Box(), false);
     if (irotAngle != 0) {
-        std::vector<uint8_t> irotPayload = {static_cast<uint8_t>(irotAngle & 0x03)};
-        addProp(wrapBox("irot", irotPayload), true);
+        addProp(wrapBox("irot", {static_cast<uint8_t>(irotAngle & 0x03)}), true);
     }
 
     const std::vector<uint8_t> ipcoBox = wrapBox("ipco", ipcoPayload);
 
     std::vector<uint8_t> ipmaPayload;
-    pushU32BE(ipmaPayload, 1); // entry_count = 1 (item 1)
-    pushU16BE(ipmaPayload, 1); // item_ID = 1
+    pushU32BE(ipmaPayload, 1);
+    pushU16BE(ipmaPayload, 1);
     pushU8(ipmaPayload, static_cast<uint8_t>(propAssocs.size()));
     for (const auto& [idx, essential] : propAssocs) {
         pushU8(ipmaPayload, static_cast<uint8_t>((essential ? 0x80u : 0x00u) | (idx & 0x7Fu)));
@@ -499,32 +506,27 @@ HeicMuxResult muxHevcMain10ToDisplayP3Heic(const HeicMuxInput& input) {
     iprpPayload.insert(iprpPayload.end(), ipmaBox.begin(), ipmaBox.end());
     const std::vector<uint8_t> iprpBox = wrapBox("iprp", iprpPayload);
 
-    // 7. iloc box (version 0: offset_size=4, length_size=4, base_offset_size=0)
-    // Build with placeholder offsets first, then patch exact file offsets into mdat!
     std::vector<uint8_t> ilocPayload;
-    pushU8(ilocPayload, 0x44); // offset_size=4, length_size=4
-    pushU8(ilocPayload, 0x00); // base_offset_size=0, reserved=0
-    pushU16BE(ilocPayload, 2); // item_count = 2
+    pushU8(ilocPayload, 0x44);
+    pushU8(ilocPayload, 0x00);
+    pushU16BE(ilocPayload, 2);
 
-    // Item 1 (hvc1)
-    pushU16BE(ilocPayload, 1); // item_ID
-    pushU16BE(ilocPayload, 0); // data_reference_index = 0 (this file)
-    pushU16BE(ilocPayload, 1); // extent_count = 1
-    const size_t item1OffsetPosInIlocPayload = ilocPayload.size();
-    pushU32BE(ilocPayload, 0); // extent_offset (patched)
+    pushU16BE(ilocPayload, 1);
+    pushU16BE(ilocPayload, 0);
+    pushU16BE(ilocPayload, 1);
+    const size_t item1OffsetPos = ilocPayload.size();
+    pushU32BE(ilocPayload, 0);
     pushU32BE(ilocPayload, static_cast<uint32_t>(hvccFrameData.size()));
 
-    // Item 2 (Exif)
     pushU16BE(ilocPayload, 2);
     pushU16BE(ilocPayload, 0);
     pushU16BE(ilocPayload, 1);
-    const size_t item2OffsetPosInIlocPayload = ilocPayload.size();
-    pushU32BE(ilocPayload, 0); // extent_offset (patched)
+    const size_t item2OffsetPos = ilocPayload.size();
+    pushU32BE(ilocPayload, 0);
     pushU32BE(ilocPayload, static_cast<uint32_t>(exifItemPayload.size()));
 
     const std::vector<uint8_t> ilocBox = wrapFullBox("iloc", 0, 0, ilocPayload);
 
-    // Assemble meta box
     std::vector<uint8_t> metaPayload;
     metaPayload.insert(metaPayload.end(), hdlrBox.begin(), hdlrBox.end());
     metaPayload.insert(metaPayload.end(), pitmBox.begin(), pitmBox.end());
@@ -535,28 +537,288 @@ HeicMuxResult muxHevcMain10ToDisplayP3Heic(const HeicMuxInput& input) {
     metaPayload.insert(metaPayload.end(), ilocBox.begin(), ilocBox.end());
     const std::vector<uint8_t> metaBox = wrapFullBox("meta", 0, 0, metaPayload);
 
-    // Assemble mdat box
     std::vector<uint8_t> mdatPayload;
     mdatPayload.reserve(hvccFrameData.size() + exifItemPayload.size());
     mdatPayload.insert(mdatPayload.end(), hvccFrameData.begin(), hvccFrameData.end());
     mdatPayload.insert(mdatPayload.end(), exifItemPayload.begin(), exifItemPayload.end());
     const std::vector<uint8_t> mdatBox = wrapBox("mdat", mdatPayload);
 
-    // Final file assembly: ftyp + meta + mdat
     res.heicBytes.reserve(ftypBox.size() + metaBox.size() + mdatBox.size());
     res.heicBytes.insert(res.heicBytes.end(), ftypBox.begin(), ftypBox.end());
     const size_t metaStartInFile = res.heicBytes.size();
     res.heicBytes.insert(res.heicBytes.end(), metaBox.begin(), metaBox.end());
-    const size_t mdatPayloadStartInFile = res.heicBytes.size() + 8; // skip mdat 8-byte box header
+    const size_t mdatPayloadStartInFile = res.heicBytes.size() + 8;
     res.heicBytes.insert(res.heicBytes.end(), mdatBox.begin(), mdatBox.end());
 
-    // Patch iloc offsets (meta FullBox header = 12 bytes, iloc FullBox header = 12 bytes)
     const size_t ilocPayloadStartInFile = metaStartInFile + 12 + ilocStartInMetaPayload + 12;
-    const uint32_t item1FileOffset = static_cast<uint32_t>(mdatPayloadStartInFile);
-    const uint32_t item2FileOffset = static_cast<uint32_t>(mdatPayloadStartInFile + hvccFrameData.size());
+    writeU32BEAt(res.heicBytes, ilocPayloadStartInFile + item1OffsetPos, static_cast<uint32_t>(mdatPayloadStartInFile));
+    writeU32BEAt(res.heicBytes, ilocPayloadStartInFile + item2OffsetPos, static_cast<uint32_t>(mdatPayloadStartInFile + hvccFrameData.size()));
 
-    writeU32BEAt(res.heicBytes, ilocPayloadStartInFile + item1OffsetPosInIlocPayload, item1FileOffset);
-    writeU32BEAt(res.heicBytes, ilocPayloadStartInFile + item2OffsetPosInIlocPayload, item2FileOffset);
+    res.ok = true;
+    return res;
+}
+
+HeicMuxResult muxTiledHevcMain10ToDisplayP3Heic(const HeicTiledMuxInput& input) {
+    HeicMuxResult res;
+    if (input.gridCols == 0 || input.gridRows == 0 || input.gridCols > 256 || input.gridRows > 256) {
+        res.error = "Invalid HEIF grid dimensions";
+        return res;
+    }
+    if (input.tileWidth == 0 || input.tileHeight == 0 || input.outputWidth == 0 || input.outputHeight == 0) {
+        res.error = "Invalid HEIC tile/output dimensions";
+        return res;
+    }
+    const size_t expectedTiles = static_cast<size_t>(input.gridCols) * static_cast<size_t>(input.gridRows);
+    if (input.tiles.size() != expectedTiles || expectedTiles == 0 || expectedTiles > 65000) {
+        res.error = "HEIF grid tile count mismatch";
+        return res;
+    }
+
+    // 1. Extract shared VPS/SPS/PPS from CSD (and fall back to scanning tiles if inline)
+    std::vector<std::vector<uint8_t>> vpsList, spsList, ppsList;
+    if (input.csdAnnexBData && input.csdAnnexBSize > 0) {
+        std::vector<Nalu> csdNalus;
+        parseAnnexBNalus(input.csdAnnexBData, input.csdAnnexBSize, csdNalus);
+        for (const auto& n : csdNalus) {
+            if (n.type == 32 && vpsList.empty()) vpsList.push_back(n.data);
+            else if (n.type == 33 && spsList.empty()) spsList.push_back(n.data);
+            else if (n.type == 34 && ppsList.empty()) ppsList.push_back(n.data);
+        }
+    }
+
+    // 2. Convert every tile from Annex-B to 4-byte length-prefixed HVCC sample bytes
+    std::vector<std::vector<uint8_t>> tilePayloads(expectedTiles);
+    size_t totalTileBytes = 0;
+    for (size_t i = 0; i < expectedTiles; ++i) {
+        const auto& slice = input.tiles[i];
+        if (!slice.annexBData || slice.annexBSize == 0) {
+            res.error = "Empty tile bitstream at index " + std::to_string(i);
+            return res;
+        }
+        std::vector<Nalu> tileNalus;
+        parseAnnexBNalus(slice.annexBData, slice.annexBSize, tileNalus);
+        auto& hvcc = tilePayloads[i];
+        hvcc.reserve(slice.annexBSize);
+        for (const auto& n : tileNalus) {
+            if (n.type == 32) {
+                if (vpsList.empty()) vpsList.push_back(n.data);
+            } else if (n.type == 33) {
+                if (spsList.empty()) spsList.push_back(n.data);
+            } else if (n.type == 34) {
+                if (ppsList.empty()) ppsList.push_back(n.data);
+            } else if (n.type <= 31 || n.type == 39 || n.type == 40) {
+                pushU32BE(hvcc, static_cast<uint32_t>(n.data.size()));
+                hvcc.insert(hvcc.end(), n.data.begin(), n.data.end());
+            }
+        }
+        if (hvcc.empty()) {
+            res.error = "Missing VCL IDR frame in tile " + std::to_string(i);
+            return res;
+        }
+        totalTileBytes += hvcc.size();
+    }
+
+    if (spsList.empty() || ppsList.empty()) {
+        res.error = "Tiled HEVC bitstream missing SPS/PPS parameter sets";
+        return res;
+    }
+
+    HevcSpsInfo spsInfo;
+    parseHevcSps(spsList.front(), input.bitDepth, spsInfo);
+    const uint8_t bd = static_cast<uint8_t>(spsInfo.bitDepthLumaMinus8 + 8);
+
+    const std::vector<uint8_t> displayP3Icc = buildDisplayP3IccProfile();
+    const uint8_t irotAngle = exifOrientationToIrotAngle(input.exifOrientation);
+    const std::vector<uint8_t> exifItemPayload = buildExifItemPayload(
+        input.exifMeta, input.outputWidth, input.outputHeight, input.exifOrientation, irotAngle);
+
+    // ISO/IEC 23008-12 §6.6.2.3.2 ImageGrid payload (item 1)
+    std::vector<uint8_t> gridItemPayload;
+    const bool use32BitDims = (input.outputWidth > 65535u || input.outputHeight > 65535u);
+    pushU8(gridItemPayload, 0); // version = 0
+    pushU8(gridItemPayload, use32BitDims ? 1u : 0u); // flags: bit 0 = FieldLength
+    pushU8(gridItemPayload, static_cast<uint8_t>(input.gridRows - 1));
+    pushU8(gridItemPayload, static_cast<uint8_t>(input.gridCols - 1));
+    if (use32BitDims) {
+        pushU32BE(gridItemPayload, input.outputWidth);
+        pushU32BE(gridItemPayload, input.outputHeight);
+    } else {
+        pushU16BE(gridItemPayload, static_cast<uint16_t>(input.outputWidth));
+        pushU16BE(gridItemPayload, static_cast<uint16_t>(input.outputHeight));
+    }
+
+    const uint16_t gridItemId = 1;
+    const uint16_t firstTileItemId = 2;
+    const uint16_t exifItemId = static_cast<uint16_t>(expectedTiles + 2);
+    const uint16_t totalItems = static_cast<uint16_t>(expectedTiles + 2);
+
+    // 1. ftyp & hdlr & pitm
+    const std::vector<uint8_t> ftypBox = makeFtypBox();
+    const std::vector<uint8_t> hdlrBox = makeHdlrPictBox();
+
+    std::vector<uint8_t> pitmPayload;
+    pushU16BE(pitmPayload, gridItemId);
+    const std::vector<uint8_t> pitmBox = wrapFullBox("pitm", 0, 0, pitmPayload);
+
+    // 2. iinf: item 1 (grid, visible), items 2..N+1 (hvc1, HIDDEN flags=1), item N+2 (Exif, visible)
+    std::vector<uint8_t> iinfPayload;
+    pushU16BE(iinfPayload, totalItems);
+    {
+        const auto infeGrid = makeInfeV2(gridItemId, 0, "grid", "");
+        iinfPayload.insert(iinfPayload.end(), infeGrid.begin(), infeGrid.end());
+        for (size_t i = 0; i < expectedTiles; ++i) {
+            const auto infeTile = makeInfeV2(static_cast<uint16_t>(firstTileItemId + i), 1u, "hvc1", "");
+            iinfPayload.insert(iinfPayload.end(), infeTile.begin(), infeTile.end());
+        }
+        const auto infeExif = makeInfeV2(exifItemId, 0, "Exif", "Exif");
+        iinfPayload.insert(iinfPayload.end(), infeExif.begin(), infeExif.end());
+    }
+    const std::vector<uint8_t> iinfBox = wrapFullBox("iinf", 0, 0, iinfPayload);
+
+    // 3. iref: dimg (grid 1 -> tiles 2..N+1) + cdsc (Exif N+2 -> grid 1)
+    std::vector<uint8_t> dimgPayload;
+    pushU16BE(dimgPayload, gridItemId);
+    pushU16BE(dimgPayload, static_cast<uint16_t>(expectedTiles));
+    for (size_t i = 0; i < expectedTiles; ++i) {
+        pushU16BE(dimgPayload, static_cast<uint16_t>(firstTileItemId + i));
+    }
+    std::vector<uint8_t> cdscPayload;
+    pushU16BE(cdscPayload, exifItemId);
+    pushU16BE(cdscPayload, 1);
+    pushU16BE(cdscPayload, gridItemId);
+
+    std::vector<uint8_t> irefPayload;
+    const auto dimgBox = wrapBox("dimg", dimgPayload);
+    const auto cdscBox = wrapBox("cdsc", cdscPayload);
+    irefPayload.insert(irefPayload.end(), dimgBox.begin(), dimgBox.end());
+    irefPayload.insert(irefPayload.end(), cdscBox.begin(), cdscBox.end());
+    const std::vector<uint8_t> irefBox = wrapFullBox("iref", 0, 0, irefPayload);
+
+    // 4. iprp -> ipco + ipma
+    // Prop 1: hvcC (512x512 tiles, ess=1)
+    // Prop 2: ispe(tileW, tileH) (ess=0 per ISO/IEC 23008-12 §6.5.3.1!)
+    // Prop 3: pixi(3, 10, 10, 10) (ess=0)
+    // Prop 4: ispe(outputW, outputH) (ess=0 per ISO/IEC 23008-12 §6.5.3.1!)
+    // Prop 5: colr('prof') Display P3 ICC (ess=0)
+    // Prop 6: colr('nclx') Display P3 primaries=12, sRGB=13, BT.601=6, full_range=1 (ess=0)
+    // Prop 7 (optional): irot(angle) (ess=1)
+    std::vector<uint8_t> ipcoPayload;
+    auto appendIpco = [&](const std::vector<uint8_t>& box) {
+        ipcoPayload.insert(ipcoPayload.end(), box.begin(), box.end());
+    };
+    appendIpco(buildHvcCBox(spsInfo, vpsList, spsList, ppsList)); // 1
+    appendIpco(makeIspeBox(input.tileWidth, input.tileHeight));   // 2
+    appendIpco(makePixiBox(bd));                                  // 3
+    appendIpco(makeIspeBox(input.outputWidth, input.outputHeight));// 4
+    appendIpco(makeColrProfBox(displayP3Icc));                    // 5
+    appendIpco(makeColrNclxDisplayP3Box());                       // 6
+    if (irotAngle != 0) {
+        appendIpco(wrapBox("irot", {static_cast<uint8_t>(irotAngle & 0x03)})); // 7
+    }
+    const std::vector<uint8_t> ipcoBox = wrapBox("ipco", ipcoPayload);
+
+    std::vector<uint8_t> ipmaPayload;
+    pushU32BE(ipmaPayload, static_cast<uint32_t>(1 + expectedTiles)); // entry_count: grid + all tiles
+
+    // Grid item (item 1) associations: 4(non-ess), 3(non-ess), 5(non-ess), 6(non-ess), [7(ess)]
+    pushU16BE(ipmaPayload, gridItemId);
+    const uint8_t gridPropCount = (irotAngle != 0) ? 5u : 4u;
+    pushU8(ipmaPayload, gridPropCount);
+    pushU8(ipmaPayload, 4u);            // ispe(outputW, outputH), essential = 0
+    pushU8(ipmaPayload, 3u);            // pixi, essential = 0
+    pushU8(ipmaPayload, 5u);            // colr(prof), essential = 0
+    pushU8(ipmaPayload, 6u);            // colr(nclx), essential = 0
+    if (irotAngle != 0) {
+        pushU8(ipmaPayload, 0x80u | 7u);// irot, essential = 1
+    }
+
+    // Tile items (2..N+1) associations: 1(ess), 2(non-ess), 3(non-ess)
+    for (size_t i = 0; i < expectedTiles; ++i) {
+        pushU16BE(ipmaPayload, static_cast<uint16_t>(firstTileItemId + i));
+        pushU8(ipmaPayload, 3u);
+        pushU8(ipmaPayload, 0x80u | 1u); // hvcC, essential = 1
+        pushU8(ipmaPayload, 2u);         // ispe(tileW, tileH), essential = 0
+        pushU8(ipmaPayload, 3u);         // pixi, essential = 0
+    }
+    const std::vector<uint8_t> ipmaBox = wrapFullBox("ipma", 0, 0, ipmaPayload);
+
+    std::vector<uint8_t> iprpPayload;
+    iprpPayload.insert(iprpPayload.end(), ipcoBox.begin(), ipcoBox.end());
+    iprpPayload.insert(iprpPayload.end(), ipmaBox.begin(), ipmaBox.end());
+    const std::vector<uint8_t> iprpBox = wrapBox("iprp", iprpPayload);
+
+    // 5. iloc (v0: offset_size=4, length_size=4, base_offset_size=0)
+    std::vector<uint8_t> ilocPayload;
+    pushU8(ilocPayload, 0x44);
+    pushU8(ilocPayload, 0x00);
+    pushU16BE(ilocPayload, totalItems);
+
+    std::vector<size_t> ilocOffsetPositions;
+    ilocOffsetPositions.reserve(totalItems);
+
+    auto appendIlocItem = [&](uint16_t itemId, uint32_t length) {
+        pushU16BE(ilocPayload, itemId);
+        pushU16BE(ilocPayload, 0); // data_reference_index = 0
+        pushU16BE(ilocPayload, 1); // extent_count = 1
+        ilocOffsetPositions.push_back(ilocPayload.size());
+        pushU32BE(ilocPayload, 0); // extent_offset (patched below)
+        pushU32BE(ilocPayload, length);
+    };
+
+    appendIlocItem(gridItemId, static_cast<uint32_t>(gridItemPayload.size()));
+    for (size_t i = 0; i < expectedTiles; ++i) {
+        appendIlocItem(
+            static_cast<uint16_t>(firstTileItemId + i),
+            static_cast<uint32_t>(tilePayloads[i].size()));
+    }
+    appendIlocItem(exifItemId, static_cast<uint32_t>(exifItemPayload.size()));
+
+    const std::vector<uint8_t> ilocBox = wrapFullBox("iloc", 0, 0, ilocPayload);
+
+    // 6. Assemble meta box
+    std::vector<uint8_t> metaPayload;
+    metaPayload.insert(metaPayload.end(), hdlrBox.begin(), hdlrBox.end());
+    metaPayload.insert(metaPayload.end(), pitmBox.begin(), pitmBox.end());
+    metaPayload.insert(metaPayload.end(), iinfBox.begin(), iinfBox.end());
+    metaPayload.insert(metaPayload.end(), irefBox.begin(), irefBox.end());
+    metaPayload.insert(metaPayload.end(), iprpBox.begin(), iprpBox.end());
+    const size_t ilocStartInMetaPayload = metaPayload.size();
+    metaPayload.insert(metaPayload.end(), ilocBox.begin(), ilocBox.end());
+    const std::vector<uint8_t> metaBox = wrapFullBox("meta", 0, 0, metaPayload);
+
+    // 7. Assemble mdat payload: [gridItemPayload] + [tile 0..N-1 HVCC] + [exifItemPayload]
+    std::vector<uint8_t> mdatPayload;
+    mdatPayload.reserve(gridItemPayload.size() + totalTileBytes + exifItemPayload.size());
+
+    std::vector<uint32_t> itemRelOffsets;
+    itemRelOffsets.reserve(totalItems);
+
+    itemRelOffsets.push_back(static_cast<uint32_t>(mdatPayload.size()));
+    mdatPayload.insert(mdatPayload.end(), gridItemPayload.begin(), gridItemPayload.end());
+
+    for (size_t i = 0; i < expectedTiles; ++i) {
+        itemRelOffsets.push_back(static_cast<uint32_t>(mdatPayload.size()));
+        mdatPayload.insert(mdatPayload.end(), tilePayloads[i].begin(), tilePayloads[i].end());
+    }
+
+    itemRelOffsets.push_back(static_cast<uint32_t>(mdatPayload.size()));
+    mdatPayload.insert(mdatPayload.end(), exifItemPayload.begin(), exifItemPayload.end());
+
+    const std::vector<uint8_t> mdatBox = wrapBox("mdat", mdatPayload);
+
+    // 8. Final file assembly: ftyp + meta + mdat, then patch all iloc offsets
+    res.heicBytes.reserve(ftypBox.size() + metaBox.size() + mdatBox.size());
+    res.heicBytes.insert(res.heicBytes.end(), ftypBox.begin(), ftypBox.end());
+    const size_t metaStartInFile = res.heicBytes.size();
+    res.heicBytes.insert(res.heicBytes.end(), metaBox.begin(), metaBox.end());
+    const size_t mdatPayloadStartInFile = res.heicBytes.size() + 8;
+    res.heicBytes.insert(res.heicBytes.end(), mdatBox.begin(), mdatBox.end());
+
+    const size_t ilocPayloadStartInFile = metaStartInFile + 12 + ilocStartInMetaPayload + 12;
+    for (size_t idx = 0; idx < ilocOffsetPositions.size(); ++idx) {
+        const uint32_t absOffset = static_cast<uint32_t>(mdatPayloadStartInFile + itemRelOffsets[idx]);
+        writeU32BEAt(res.heicBytes, ilocPayloadStartInFile + ilocOffsetPositions[idx], absOffset);
+    }
 
     res.ok = true;
     return res;

@@ -109,30 +109,33 @@ vec3 applyDirCoupling(vec3 densityRaw, FilmStockData stock) {
     return max(dMin, dMin + coupled);
 }
 
-vec3 evalHybridDensityDeterministic(vec3 exposureAcescg, FilmStockData stock) {
+// Returns pre-DIR analytical dye-forming fraction in [0, 1] for both negative and slide stocks
+vec3 evalHybridRawFraction(vec3 exposureAcescg, FilmStockData stock) {
     bool isMono = stock.stockMeta.y > 0.5;
     bool isSlide = stock.stockMeta.z > 0.5;
     const float invLn10 = 0.4342944819;
 
-    vec3 dRaw;
     if (isMono) {
         float eMono = max(dot(max(exposureAcescg, vec3(0.0)), stock.bwSpectralWeights.rgb), 1e-6);
         float logE = log(eMono) * invLn10;
         float f = evalHdFraction(logE, stock.hdGamma.x, stock.hdLogEOffset.x, stock.hdToe.x, stock.hdShoulder.x);
-        float d = stock.hdDMin.x + (stock.hdDMax.x - stock.hdDMin.x) * (isSlide ? (1.0 - f) : f);
-        dRaw = vec3(d);
-    } else {
-        vec3 eSafe = max(exposureAcescg, vec3(1e-6));
-        vec3 logE = log(eSafe) * invLn10;
-        vec3 f = vec3(
-            evalHdFraction(logE.r, stock.hdGamma.r, stock.hdLogEOffset.r, stock.hdToe.r, stock.hdShoulder.r),
-            evalHdFraction(logE.g, stock.hdGamma.g, stock.hdLogEOffset.g, stock.hdToe.g, stock.hdShoulder.g),
-            evalHdFraction(logE.b, stock.hdGamma.b, stock.hdLogEOffset.b, stock.hdToe.b, stock.hdShoulder.b)
-        );
-        vec3 resp = isSlide ? (vec3(1.0) - f) : f;
-        dRaw = stock.hdDMin.rgb + (stock.hdDMax.rgb - stock.hdDMin.rgb) * resp;
+        float resp = isSlide ? (1.0 - f) : f;
+        return vec3(resp);
     }
 
+    vec3 eSafe = max(exposureAcescg, vec3(1e-6));
+    vec3 logE = log(eSafe) * invLn10;
+    vec3 f = vec3(
+        evalHdFraction(logE.r, stock.hdGamma.r, stock.hdLogEOffset.r, stock.hdToe.r, stock.hdShoulder.r),
+        evalHdFraction(logE.g, stock.hdGamma.g, stock.hdLogEOffset.g, stock.hdToe.g, stock.hdShoulder.g),
+        evalHdFraction(logE.b, stock.hdGamma.b, stock.hdLogEOffset.b, stock.hdToe.b, stock.hdShoulder.b)
+    );
+    return isSlide ? (vec3(1.0) - f) : f;
+}
+
+vec3 evalHybridDensityDeterministic(vec3 exposureAcescg, FilmStockData stock) {
+    vec3 resp = evalHybridRawFraction(exposureAcescg, stock);
+    vec3 dRaw = stock.hdDMin.rgb + (stock.hdDMax.rgb - stock.hdDMin.rgb) * resp;
     return applyDirCoupling(dRaw, stock);
 }
 

@@ -213,6 +213,26 @@ object AgxNativeBridge {
         focalLengthMm: Float
     ): ByteArray?
 
+    external fun nativeMuxTiledHeicP3(
+        csdAnnexB: ByteArray?,
+        tileIdrsAnnexB: Array<ByteArray>,
+        tileWidth: Int,
+        tileHeight: Int,
+        gridCols: Int,
+        gridRows: Int,
+        outputWidth: Int,
+        outputHeight: Int,
+        orientation: Int,
+        make: String,
+        model: String,
+        stockName: String,
+        emulsionMode: String,
+        exposureTimeSec: Float,
+        fNumber: Float,
+        iso: Int,
+        focalLengthMm: Float
+    ): ByteArray?
+
     external fun nativeEncodeJpegSrgb(
         rgb8Data: ByteArray,
         width: Int,

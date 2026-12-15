@@ -449,6 +449,111 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeMuxHeicP3(
 }
 
 JNIEXPORT jbyteArray JNICALL
+Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeMuxTiledHeicP3(
+    JNIEnv* env,
+    jobject,
+    jbyteArray csdAnnexB,
+    jobjectArray tileIdrsAnnexB,
+    jint tileWidth,
+    jint tileHeight,
+    jint gridCols,
+    jint gridRows,
+    jint outputWidth,
+    jint outputHeight,
+    jint orientation,
+    jstring make,
+    jstring model,
+    jstring stockName,
+    jstring emulsionMode,
+    jfloat exposureTimeSec,
+    jfloat fNumber,
+    jint iso,
+    jfloat focalLengthMm) {
+
+    if (!tileIdrsAnnexB || tileWidth <= 0 || tileHeight <= 0 ||
+        gridCols <= 0 || gridRows <= 0 || outputWidth <= 0 || outputHeight <= 0) {
+        return nullptr;
+    }
+
+    const jsize tileCount = env->GetArrayLength(tileIdrsAnnexB);
+    if (tileCount != gridCols * gridRows) {
+        LOGE("nativeMuxTiledHeicP3: tileCount (%d) != gridCols*gridRows (%d)",
+             static_cast<int>(tileCount), static_cast<int>(gridCols * gridRows));
+        return nullptr;
+    }
+
+    jbyte* csdPtr = nullptr;
+    jsize csdLen = 0;
+    if (csdAnnexB) {
+        csdPtr = env->GetByteArrayElements(csdAnnexB, nullptr);
+        csdLen = env->GetArrayLength(csdAnnexB);
+    }
+
+    std::vector<jbyteArray> tileArrays(static_cast<size_t>(tileCount), nullptr);
+    std::vector<jbyte*> tilePtrs(static_cast<size_t>(tileCount), nullptr);
+    agx::android_export::HeicTiledMuxInput in{};
+    in.csdAnnexBData = csdPtr ? reinterpret_cast<const uint8_t*>(csdPtr) : nullptr;
+    in.csdAnnexBSize = static_cast<size_t>(csdLen);
+    in.tileWidth = static_cast<uint32_t>(tileWidth);
+    in.tileHeight = static_cast<uint32_t>(tileHeight);
+    in.gridCols = static_cast<uint32_t>(gridCols);
+    in.gridRows = static_cast<uint32_t>(gridRows);
+    in.outputWidth = static_cast<uint32_t>(outputWidth);
+    in.outputHeight = static_cast<uint32_t>(outputHeight);
+    in.exifOrientation = static_cast<uint16_t>(orientation > 0 ? orientation : 1);
+    in.bitDepth = 10;
+    in.exifMeta.make = jstringToStd(env, make);
+    in.exifMeta.model = jstringToStd(env, model);
+    in.exifMeta.stockName = jstringToStd(env, stockName);
+    in.exifMeta.emulsionMode = jstringToStd(env, emulsionMode);
+    in.exifMeta.exposureTimeSec = exposureTimeSec;
+    in.exifMeta.fNumber = fNumber;
+    in.exifMeta.iso = iso > 0 ? static_cast<uint32_t>(iso) : 0u;
+    in.exifMeta.focalLengthMm = focalLengthMm;
+    in.tiles.resize(static_cast<size_t>(tileCount));
+
+    bool allValid = true;
+    for (jsize i = 0; i < tileCount; ++i) {
+        auto arr = static_cast<jbyteArray>(env->GetObjectArrayElement(tileIdrsAnnexB, i));
+        tileArrays[static_cast<size_t>(i)] = arr;
+        if (!arr) {
+            allValid = false;
+            break;
+        }
+        jbyte* ptr = env->GetByteArrayElements(arr, nullptr);
+        tilePtrs[static_cast<size_t>(i)] = ptr;
+        in.tiles[static_cast<size_t>(i)].annexBData = reinterpret_cast<const uint8_t*>(ptr);
+        in.tiles[static_cast<size_t>(i)].annexBSize = static_cast<size_t>(env->GetArrayLength(arr));
+    }
+
+    agx::android_export::HeicMuxResult res{};
+    if (allValid) {
+        res = agx::android_export::muxTiledHevcMain10ToDisplayP3Heic(in);
+    } else {
+        res.error = "Null tile array element";
+    }
+
+    for (jsize i = 0; i < tileCount; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        if (tileArrays[idx] && tilePtrs[idx]) {
+            env->ReleaseByteArrayElements(tileArrays[idx], tilePtrs[idx], JNI_ABORT);
+        }
+        if (tileArrays[idx]) {
+            env->DeleteLocalRef(tileArrays[idx]);
+        }
+    }
+    if (csdAnnexB && csdPtr) {
+        env->ReleaseByteArrayElements(csdAnnexB, csdPtr, JNI_ABORT);
+    }
+
+    if (!res.ok) {
+        LOGE("muxTiledHevcMain10ToDisplayP3Heic failed: %s", res.error.c_str());
+        return nullptr;
+    }
+    return vecToJByteArray(env, res.heicBytes);
+}
+
+JNIEXPORT jbyteArray JNICALL
 Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeEncodeJpegSrgb(
     JNIEnv* env,
     jobject,
