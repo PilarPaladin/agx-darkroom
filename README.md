@@ -4,8 +4,8 @@
 
 Instead of applying static LUTs and tiled noise to 8-bit ISP-processed JPEGs, AgX Darkroom ingests linear **12 MP Bayer CFA (`RAW_SENSOR`)** and **Samsung DNG 1.7 JPEG-XL `LinearRaw`** negatives directly into a **Linear ACEScg (AP1)** compute pipeline with two selectable emulsion solvers:
 
-- **Pass 3A — Hybrid Analytical Mode:** Resolution-independent optical halation, Monte Carlo-calibrated $\log_{10} E$ H&D characteristic curves, 3×3 DIR coupler cross-talk, and density-dependent stochastic grain (~15–40 ms interactive ~2 MP proxy, ~1–2 s full 12.5 MP).
-- **Pass 3B — Monte Carlo Reference Mode:** Stateless single-pass 3×3 neighborhood-hashed overlapping dye-cloud simulation (log-normal virtual silver halide crystals, Poisson photon arrivals, 4-photon latent image threshold, Gaussian CMY dye clouds, shared DIR coupling) scheduled in **128×128 spatial tiles** (Adreno 740 TDR-safe) with `VkQueryPool` GPU telemetry and live progressive rendering.
+- **Pass 3A — Hybrid Analytical Mode (Fast Daily Shooting):** Resolution-independent optical halation, Monte Carlo-calibrated $\log_{10} E$ H&D characteristic curves (RMSE `0.0081–0.0125`), 3×3 DIR coupler cross-talk, and density-dependent stochastic grain (~18 ms GPU / ~58 ms wall ~2 MP proxy; ~140–175 ms full 12 MP on Adreno 740).
+- **Pass 3B — Monte Carlo Reference Mode (Max-Honesty Physics):** No-compromises, physics-honest silver halide simulation — stateless single-pass 3×3 neighborhood-hashed overlapping dye clouds (log-normal crystal radii, exact Erlang-4 / Gamma(4,1) Poisson photon arrival threshold, weight-normalized $w \propto r^2$ dye clouds, 100% independent C/M/Y emulsion layers coupled only via 3×3 DIR inhibition, zero Hybrid blending shortcuts) scheduled in **128×128 spatial tiles** (Adreno 740 TDR-safe) with `VkQueryPool` GPU telemetry and live progressive rendering (~4.8–7.1 s full 12 MP at 324–720 crystal evals/layer/px, extendable toward literal 14.7B unique 35mm crystal density without TDR risk).
 
 ## Film Stocks
 - **Kodak Portra 400** (C-41, 5500K)

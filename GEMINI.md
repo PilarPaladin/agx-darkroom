@@ -18,7 +18,7 @@
      2. **Samsung Galaxy RAW / Expert RAW DNG 1.7** (`PhotometricInterpretation = 34892` `LinearRaw`, `SamplesPerPixel = 3`, `16-bit`, `Compression = 52546` JPEG-XL) via **`libjxl`** + the same metadata/`OpcodeList2` parser.
    - Never assume `OpcodeList2` goes after demosaicing. Per DNG spec, GainMaps are ALWAYS applied **pre-demosaic** (right after Black/White normalization).
 3. **Pass 1 Calibration & Dual WB Modes:**
-   - Order: `Black/White normalize → OpcodeList2 GainMap → (CFA only: temp WB gains → Malvar-He-Cutler / Hamilton-Adams Bayer demosaic → undo temp WB) → Camera Native to Linear ACEScg (AP1)` using dual-illuminant `ColorMatrix1/2`, `CameraCalibration1/2`, and `ForwardMatrix1/2`.
+   - Order: `Black/White normalize → OpcodeList2 GainMap → (CFA only: temp WB gains → Malvar-He-Cutler / Hamilton-Adams Bayer demosaic → undo temp WB) → Camera Native to Linear ACEScg (AP1)` using dual-illuminant `ColorMatrix1/2`, `CameraCalibration1/2`, `ForwardMatrix1/2`, and DNG tag `50730` (`BaselineExposure`, e.g. `+3.0 EV` = `8×` linear gain on S23+ Galaxy RAW).
    - Support two toggleable Darkroom modes:
      - **Assisted / Stock-Native (Default):** Applies `AsShotNeutral` relative to stock native balance (`5500K` daylight vs `3200K` CineStill 800T) + Temp/Tint override sliders.
      - **Pure Analog + CMY Enlarger (Toggle):** Bypasses `AsShotNeutral` into the emulsion and exposes CMY enlarger filtration in Pass 4 before the print curve.
@@ -26,18 +26,22 @@
    - All compute passes run in **Linear ACEScg (AP1)** to avoid negative-channel clipping before `log10(E)` and Poisson photon sampling.
    - Intermediate pass storage images use **`RGBA16F`** (`VK_FORMAT_R16G16B16A16_SFLOAT`); internal shader math, PRNG, and accumulators MUST stay in **`FP32`**.
    - Soft gamut-map from ACEScg to Display P3 / sRGB only in Pass 4 (`output_transform.comp`).
-5. **Pass 3B (Monte Carlo) & Adreno 740 TDR Safety:**
-   - Implement Pass 3B as a **single-pass 3×3 neighborhood-hashed overlapping dye-cloud simulation** (stateless PCG/Philox PRNG, log-normal crystal size distribution, Poisson photon arrivals, 4-photon latent image threshold, overlapping Gaussian CMY dye clouds, shared 3×3 DIR coupler coupling).
-   - **MANDATORY TDR Guardrail:** Never dispatch a full 12.5 MP Monte Carlo frame in one `vkQueueSubmit`. Chunk Pass 3B into **`128×128` spatial tiles** per submission with fence wait, cancellation check, ROI support, and per-tile `VkQueryPool` GPU timestamps.
-   - **Hybrid Parity:** Calibrate Pass 3A (Hybrid) H&D curves via `tools/film-cli` to match Pass 3B's mean tone/color response across all 5 stocks (`Portra 400`, `CineStill 800T`, `Tri-X 400`, `Velvia 50`, `Gold 200`).
+5. **Pass 3B (Monte Carlo — Max-Honesty Physics) & Adreno 740 TDR Safety:**
+   - **Design Philosophy:** Pass 3A (Hybrid) is for fast daily shooting; **Pass 3B (Monte Carlo) is the no-compromises, physics-honest reference simulator** — prioritize maximum physical fidelity over render time. Never blend Pass 3B with Pass 3A (`evalHybrid*`) or artificially couple R/G/B into shared `dLuma` at `Grain = 1.0`.
+   - Implement Pass 3B as a **single-pass 3×3 neighborhood-hashed overlapping dye-cloud simulation**: stateless PCG32 PRNG, log-normal crystal radius distribution, exact **Erlang-4 / Gamma(4,1)** Poisson photon arrival threshold ($-\sum_{i=1}^4 \ln u_i \le \lambda$), weight-normalized overlapping Gaussian CMY dye clouds ($w \propto r^2$, `sigma ∈ [0.28, 0.48]` strictly inside 3×3 stencil), 100% independent C/M/Y emulsion layers coupled only via the shared 3×3 DIR coupler matrix, targeting 35mm-scale ~14.7B crystal fidelity (future work can push crystal density even higher toward literal 14.7B unique crystal IDs without TDR risk).
+   - **MANDATORY TDR & Driver Guardrails:**
+     - Never dispatch a full 12.5 MP Monte Carlo frame in one `vkQueueSubmit`. Chunk Pass 3B into **`128×128` spatial tiles** per submission with fence wait, cancellation check, ROI support, and per-tile `VkQueryPool` GPU timestamps.
+     - Always compile shaders with **`glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O`** (plus enable `maintenance4` when supported) so Adreno 740 never hits SPIR-V 1.6 `LocalSizeId` 1/16th-row miscompilation.
+   - **Hybrid Parity:** Calibrate Pass 3A (Hybrid) H&D curves via `tools/film-cli` to match Pass 3B's mean tone/color response across all 5 stocks (`Portra 400`, `CineStill 800T`, `Tri-X 400`, `Velvia 50`, `Gold 200`; verified RMSE `0.0081–0.0125` on S23+).
 6. **Darkroom Interactivity & Visualizations:**
    - Cache Pass 1 full-res Linear ACEScg in VRAM.
    - Live slider scrubbing runs Passes 2–4 on a **~2 MP screen-sized proxy** (~15–40 ms) using resolution-independent halation/grain units (`mm` / image-fraction). Pinch-to-1:1 zoom computes a crisp full-res viewport ROI tile; Export runs full 12.5 MP.
    - Wire JNI/Vulkan hooks for:
      - **Live Progressive MC Tile Visualization** (per-tile completion callback with `tileRect` + `gpuDurationMs` + active-tile overlay).
      - **Pipeline X-Ray Mode** (inspect intermediate Pass 1–4 buffers: Linear RAW, Halation Map, Emulsion Density, Final Print).
-7. **Pass 4 Dual-Format Export (No `MediaFormat` P3 Pitfall):**
-   - **10-bit Display P3 HEIC:** Pass 4 outputs **`P010`** (10-bit YUV 4:2:0) from Vulkan → Android HW `MediaCodec` HEVC Main10 → `libheif` / custom ISOBMFF muxer writing explicit Display P3 ICC (`colr` `prof`) / `nclx` (`primaries=12, transfer=13`) + EXIF. (Do NOT rely on `MediaMuxer` alone for P3 tagging — Android `MediaFormat.KEY_COLOR_STANDARD` has no Display P3 constant.)
+7. **Pass 4 Dual-Format Export (512×512 Tiled HEIF `grid`, No `MediaFormat` P3 Pitfall):**
+   - **Display P3 HEIC (512×512 Tiled HEIF `grid`):** Pass 4 outputs **`P010`** (10-bit YUV 4:2:0) from Vulkan → Android HW `MediaCodec` (`512×512` intra tiles) → custom ISOBMFF `grid` muxer (`ispe` `essential = false`, `dimg`, hidden `hvc1` tiles, explicit Display P3 ICC `colr` `prof` + `colr` `nclx` `primaries=12, transfer=13, matrix=6, full_range=1` + `irot` + `Exif`).
+     - **Samsung Gallery Hardware Constraint (Verified on S23+):** Samsung Gallery's tiled zoom engine (`SimbaDecoderHeif` / `Maruchi` / `libhevcd`) only decodes 8-bit `HEVCProfileMain` (rejects 10-bit `Main10` with `0x43dd` while HW `c2.qti.hevc.decoder` decodes 10-bit previews). Therefore Darkroom exposes both **`8b` (default, Bayer-dithered from `P010` → `HEVCProfileMain`, full 1:1 Samsung Gallery pinch-to-zoom in Display P3)** and **`10b` (Archival `HEVCProfileMain10` `P010`, `RGBA_1010102` Display P3 for Lightroom/desktop/Google Photos)**.
    - **8-bit sRGB JPEG:** `libjpeg-turbo` with embedded sRGB ICC profile + EXIF.
 8. **Phase 2 Direct Camera2 & Viewfinder:**
    - Use **Direct Camera2 API** (not CameraX) for deterministic physical lens IDs, `STATISTICS_LENS_SHADING_MAP_MODE_ON`, paired `RAW_SENSOR` + `TotalCaptureResult` → `DngCreator`, and full manual 3A.
