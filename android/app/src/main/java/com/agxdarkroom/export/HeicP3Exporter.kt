@@ -107,12 +107,25 @@ object HeicP3Exporter {
         pipeline: AgxPipelineManager,
         request: DarkroomRenderRequest,
         priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM,
-        bitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
+        bitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3,
+        cropFactor: Float = 1.0f
     ): ExportOutcome {
-        val exportReq = request.copy(
-            outputTarget = OutputTarget.EXPORT_P010_P3,
-            renderScale = RenderScale.FULL_RES
-        )
+        val activeMeta = pipeline.activeMetadata
+        val useCrop = cropFactor > 1.02f && activeMeta != null && activeMeta.width > 0 && activeMeta.height > 0
+        val exportReq = if (useCrop) {
+            request.copy(
+                outputTarget = OutputTarget.EXPORT_P010_P3,
+                renderScale = RenderScale.ROI_TILE_1TO1,
+                roi = com.agxdarkroom.camera.CameraCoordinateMapper.computeCenteredCropRoi(
+                    activeMeta!!.width, activeMeta.height, cropFactor
+                )
+            )
+        } else {
+            request.copy(
+                outputTarget = OutputTarget.EXPORT_P010_P3,
+                renderScale = RenderScale.FULL_RES
+            )
+        }
         val renderResult = pipeline.render(exportReq, priority)
         if (!renderResult.ok) {
             return ExportOutcome(ok = false, error = renderResult.error.ifBlank { "Vulkan P010 render failed" })

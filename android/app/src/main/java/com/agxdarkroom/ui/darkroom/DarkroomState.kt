@@ -62,6 +62,7 @@ data class DarkroomControlsState(
     val zoomScale: Float = 1.0f,
     val panNormX: Float = 0.5f,
     val panNormY: Float = 0.5f,
+    val cropFactor: Float = 1.0f,
     val mcSeed: Int = 1337,
     val heicBitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
 ) {
@@ -77,7 +78,8 @@ data class DarkroomControlsState(
         splitPosition = splitPosition.coerceIn(0.05f, 0.95f),
         zoomScale = zoomScale.coerceIn(1.0f, 4.0f),
         panNormX = panNormX.coerceIn(0.0f, 1.0f),
-        panNormY = panNormY.coerceIn(0.0f, 1.0f)
+        panNormY = panNormY.coerceIn(0.0f, 1.0f),
+        cropFactor = cropFactor.coerceIn(1.0f, 3.0f)
     )
 
     fun toRenderRequest(

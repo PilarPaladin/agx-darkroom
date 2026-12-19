@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.camera.Camera2RawController
+import com.agxdarkroom.camera.FocalLengthPreset
 import com.agxdarkroom.camera.Manual3AConfig
 import com.agxdarkroom.camera.RawLensDiscovery
 import com.agxdarkroom.camera.VerifiedRawLens
@@ -82,6 +84,7 @@ fun CameraViewfinderScreen(
 
     var lenses by remember { mutableStateOf<List<VerifiedRawLens>>(emptyList()) }
     var selectedLens by remember { mutableStateOf<VerifiedRawLens?>(null) }
+    var cropFactor by remember { mutableFloatStateOf(FocalLengthPreset.DEFAULT_35MM_CROP) }
     var activeStock by remember { mutableStateOf(app.preferences.activeStock) }
     var autoDevelopOn by remember { mutableStateOf(app.preferences.autoDevelopEnabled) }
     var manualDrawerOpen by remember { mutableStateOf(false) }
@@ -106,13 +109,19 @@ fun CameraViewfinderScreen(
         Camera2RawController(
             context = context,
             onRawCaptured = { capture ->
+                val activeCrop = cropFactor
                 scope.launch(Dispatchers.IO) {
-                    app.vaultRepository.recordCapturedNegative(capture, activeStock)
+                    app.vaultRepository.recordCapturedNegative(capture, activeStock, cropFactor = activeCrop)
                     withContext(Dispatchers.Main) {
-                        statusText = if (autoDevelopOn) {
-                            "RAW saved • Auto-Developing ${activeStock.shortName} P3 HEIC..."
+                        val focalTag = if (selectedLens?.label == "1x") {
+                            FocalLengthPreset.formatEquivMm(activeCrop)
                         } else {
-                            "RAW saved to Virtual Roll (${capture.width}x${capture.height})"
+                            "${"%.1f".format(activeCrop)}x"
+                        }
+                        statusText = if (autoDevelopOn) {
+                            "RAW saved ($focalTag) • Auto-Developing ${activeStock.shortName} P3 HEIC..."
+                        } else {
+                            "RAW saved to Virtual Roll ($focalTag • ${capture.width}x${capture.height})"
                         }
                     }
                 }
@@ -142,9 +151,16 @@ fun CameraViewfinderScreen(
         val lens = selectedLens
         val surf = previewSurface
         if (hasCameraPermission && lens != null && surf != null) {
+            // Default rear 1x to classic 35mm framing (1.52x non-destructive RAW crop); 1.0x on 0.6x/Front
+            cropFactor = if (lens.label == "1x") FocalLengthPreset.DEFAULT_35MM_CROP else 1.0f
             controller.openLens(lens, surf)
-            statusText = "${lens.label} (${"%.1f".format(lens.focalLengthMm)}mm) RAW • ${lens.rawMaxWidth}x${lens.rawMaxHeight}"
+            statusText = "${lens.label} (${FocalLengthPreset.formatEquivMm(cropFactor)}) RAW • ${lens.rawMaxWidth}x${lens.rawMaxHeight}"
         }
+    }
+
+    LaunchedEffect(cropFactor) {
+        renderer.digitalZoomFactor = cropFactor
+        glViewRef?.requestRender()
     }
 
     // Auto-bake 33x33x33 3D LUT directly from Vulkan Pass 3A+4 on stock change
@@ -235,6 +251,14 @@ fun CameraViewfinderScreen(
                 .weight(1f)
                 .background(AgxColors.PureBlack)
                 .pointerInput(hasCameraPermission) {
+                    detectTransformGestures { _, _, zoom, _ ->
+                        if (!hasCameraPermission) return@detectTransformGestures
+                        if (kotlin.math.abs(zoom - 1f) > 0.002f) {
+                            cropFactor = (cropFactor * zoom).coerceIn(1.0f, 3.0f)
+                        }
+                    }
+                }
+                .pointerInput(hasCameraPermission) {
                     detectTapGestures { offset ->
                         if (!hasCameraPermission) {
                             onRequestCameraPermission()
@@ -309,33 +333,68 @@ fun CameraViewfinderScreen(
                 )
             }
 
-            // Verified RAW-Only Lens Selector Pills (floating bottom-center of viewfinder)
-            if (lenses.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 12.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(AgxColors.PureBlack.copy(alpha = 0.72f))
-                        .border(1.dp, AgxColors.BorderSubtle, RoundedCornerShape(20.dp))
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    lenses.forEach { lens ->
-                        val isSel = selectedLens?.stableKey == lens.stableKey
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (isSel) AgxColors.AmberSafelight else AgxColors.SurfaceCard)
-                                .clickable { selectedLens = lens }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = lens.label,
-                                color = if (isSel) AgxColors.PureBlack else AgxColors.WarmWhite,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+            // Focal-Length Crop Pills (23mm / 28mm / 35mm default / 50mm) + Verified RAW Lens Pills
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (selectedLens?.label == "1x" || lenses.isEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(AgxColors.PureBlack.copy(alpha = 0.72f))
+                            .border(1.dp, AgxColors.BorderSubtle, RoundedCornerShape(18.dp))
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        FocalLengthPreset.entries.forEach { preset ->
+                            val isSel = kotlin.math.abs(cropFactor - preset.cropFactor) < 0.08f
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (isSel) AgxColors.AmberSafelight else AgxColors.SurfaceCard)
+                                    .clickable { cropFactor = preset.cropFactor }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = preset.label,
+                                    color = if (isSel) AgxColors.PureBlack else AgxColors.WarmWhite,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (lenses.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(AgxColors.PureBlack.copy(alpha = 0.72f))
+                            .border(1.dp, AgxColors.BorderSubtle, RoundedCornerShape(20.dp))
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        lenses.forEach { lens ->
+                            val isSel = selectedLens?.stableKey == lens.stableKey
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (isSel) AgxColors.AmberSafelight else AgxColors.SurfaceCard)
+                                    .clickable { selectedLens = lens }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = lens.label,
+                                    color = if (isSel) AgxColors.PureBlack else AgxColors.WarmWhite,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }

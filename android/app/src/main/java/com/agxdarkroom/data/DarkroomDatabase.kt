@@ -5,7 +5,7 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-@Database(entities = [NegativeEntity::class], version = 1, exportSchema = false)
+@Database(entities = [NegativeEntity::class], version = 2, exportSchema = false)
 abstract class DarkroomDatabase : RoomDatabase() {
     abstract fun negativeDao(): NegativeDao
 
@@ -19,7 +19,7 @@ abstract class DarkroomDatabase : RoomDatabase() {
                     context.applicationContext,
                     DarkroomDatabase::class.java,
                     "agx_darkroom_vault.db"
-                ).build().also { instance = it }
+                ).fallbackToDestructiveMigration(true).build().also { instance = it }
             }
     }
 }

@@ -16,6 +16,7 @@ data class NegativeEntity(
     val iso: Int = 0,
     val fNumber: Float = 0f,
     val focalLengthMm: Float = 0f,
+    val cropFactor: Float = 1.0f,
     val fileSizeBytes: Long = 0L,
     val isPinned: Boolean = false,
     val exportedHeicUri: String? = null,

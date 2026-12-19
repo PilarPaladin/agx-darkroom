@@ -366,6 +366,13 @@ fun DarkroomScreen(viewModel: DarkroomViewModel) {
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val cropLabel = com.agxdarkroom.camera.FocalLengthPreset.formatEquivMm(state.controls.cropFactor)
+                    CompactToggleChip(
+                        label = cropLabel,
+                        selected = state.controls.cropFactor > 1.02f,
+                        accent = AgxColors.AmberSafelight,
+                        onClick = { viewModel.cycleCropPreset() }
+                    )
                     val is10b = state.controls.heicBitDepthMode == HeicBitDepthMode.ARCHIVAL_10BIT_P3
                     CompactToggleChip(
                         label = if (is10b) "10b" else "8b",

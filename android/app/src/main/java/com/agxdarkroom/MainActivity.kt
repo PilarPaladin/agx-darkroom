@@ -147,6 +147,7 @@ private fun AgxDarkroomRoot() {
                 AgxDestination.VAULT -> VaultScreen(
                     onOpenInDarkroom = { entity ->
                         darkroomViewModel.selectStock(FilmStock.fromId(entity.stockId))
+                        darkroomViewModel.selectCropFactor(entity.cropFactor)
                         darkroomViewModel.loadDngFromPath(entity.dngPath, File(entity.dngPath).name)
                         currentTab = AgxDestination.DARKROOM
                     }

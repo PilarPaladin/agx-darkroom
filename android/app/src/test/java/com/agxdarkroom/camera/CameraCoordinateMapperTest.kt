@@ -83,4 +83,37 @@ class CameraCoordinateMapperTest {
         val chosen = CameraCoordinateMapper.choosePreviewSize(sizes, rawWidth = 4080, rawHeight = 3060)
         assertEquals(1920 to 1440, chosen)
     }
+
+    @Test
+    fun centeredCropRoiFor35mmProducesEvenAlignedCenteredRawSubframe() {
+        val roi = CameraCoordinateMapper.computeCenteredCropRoi(
+            fullWidth = 4080,
+            fullHeight = 3060,
+            cropFactor = FocalLengthPreset.MM_35.cropFactor
+        )
+        assertEquals(0, roi.width % 2)
+        assertEquals(0, roi.height % 2)
+        assertEquals(0, roi.x % 2)
+        assertEquals(0, roi.y % 2)
+        // 4080 / (35/23) = 2681.14 -> 2680, 3060 / (35/23) = 2010.85 -> 2010
+        assertEquals(2680, roi.width)
+        assertEquals(2010, roi.height)
+        assertEquals(700, roi.x)
+        assertEquals(524, roi.y)
+    }
+
+    @Test
+    fun zoomedTapMapsIntoCentralSubregionOfSensor() {
+        // 2x digital zoom: tapping the top-left of the preview maps to (0.25, 0.25) instead of (0, 0)
+        val pt = CameraCoordinateMapper.mapViewportTapToPreviewNorm(
+            tapX = 0f, tapY = 180f,
+            viewportWidth = 1080, viewportHeight = 1800,
+            bufferWidth = 1920, bufferHeight = 1440,
+            sensorOrientation = 90,
+            zoomFactor = 2.0f
+        )
+        assertNotNull(pt)
+        assertEquals(0.25f, pt!!.x, 1e-4f)
+        assertEquals(0.25f, pt.y, 1e-4f)
+    }
 }

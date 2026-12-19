@@ -31,12 +31,25 @@ object JpegSrgbExporter {
         pipeline: AgxPipelineManager,
         request: DarkroomRenderRequest,
         quality: Int = 95,
-        priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM
+        priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM,
+        cropFactor: Float = 1.0f
     ): Pair<ByteArray?, String> {
-        val exportReq = request.copy(
-            outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
-            renderScale = RenderScale.FULL_RES
-        )
+        val activeMeta = pipeline.activeMetadata
+        val useCrop = cropFactor > 1.02f && activeMeta != null && activeMeta.width > 0 && activeMeta.height > 0
+        val exportReq = if (useCrop) {
+            request.copy(
+                outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
+                renderScale = RenderScale.ROI_TILE_1TO1,
+                roi = com.agxdarkroom.camera.CameraCoordinateMapper.computeCenteredCropRoi(
+                    activeMeta!!.width, activeMeta.height, cropFactor
+                )
+            )
+        } else {
+            request.copy(
+                outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
+                renderScale = RenderScale.FULL_RES
+            )
+        }
         val renderResult = pipeline.render(exportReq, priority)
         if (!renderResult.ok) {
             return null to renderResult.error.ifBlank { "Vulkan sRGB RGB8 render failed" }
@@ -70,9 +83,10 @@ object JpegSrgbExporter {
         context: Context,
         pipeline: AgxPipelineManager,
         request: DarkroomRenderRequest,
-        quality: Int = 95
+        quality: Int = 95,
+        cropFactor: Float = 1.0f
     ): ExportOutcome {
-        val (jpegBytes, err) = encodeJpegBytes(pipeline, request, quality)
+        val (jpegBytes, err) = encodeJpegBytes(pipeline, request, quality, cropFactor = cropFactor)
         if (jpegBytes == null) return ExportOutcome(ok = false, error = err)
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -108,9 +122,10 @@ object JpegSrgbExporter {
         context: Context,
         pipeline: AgxPipelineManager,
         request: DarkroomRenderRequest,
-        quality: Int = 94
+        quality: Int = 94,
+        cropFactor: Float = 1.0f
     ): ExportOutcome {
-        val (jpegBytes, err) = encodeJpegBytes(pipeline, request, quality)
+        val (jpegBytes, err) = encodeJpegBytes(pipeline, request, quality, cropFactor = cropFactor)
         if (jpegBytes == null) return ExportOutcome(ok = false, error = err)
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())

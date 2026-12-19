@@ -148,6 +148,17 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     fun selectWbMode(mode: WbMode) = updateControls(immediate = true) { it.copy(wbMode = mode) }
     fun selectEmulsionMode(mode: EmulsionMode) = updateControls(immediate = true) { it.copy(emulsionMode = mode) }
     fun selectXRayStage(stage: XRayStage) = updateControls(immediate = true) { it.copy(xrayStage = stage) }
+    fun selectCropFactor(cropFactor: Float) = updateControls(immediate = true) { it.copy(cropFactor = cropFactor) }
+    fun cycleCropPreset() {
+        val cur = _uiState.value.controls.cropFactor
+        val next = when {
+            cur < 1.15f -> com.agxdarkroom.camera.FocalLengthPreset.MM_28.cropFactor
+            cur < 1.40f -> com.agxdarkroom.camera.FocalLengthPreset.MM_35.cropFactor
+            cur < 1.90f -> com.agxdarkroom.camera.FocalLengthPreset.MM_50.cropFactor
+            else -> com.agxdarkroom.camera.FocalLengthPreset.MM_23.cropFactor
+        }
+        selectCropFactor(next)
+    }
     fun toggleSplitScreen(enabled: Boolean) = updateControls(immediate = true) { it.copy(splitScreenEnabled = enabled) }
     fun toggleHeicBitDepthMode() {
         _uiState.update { st ->
@@ -199,18 +210,23 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             val meta = state.metadata ?: return@launch
             val controls = state.controls
 
-            val useRoi = controls.zoomScale >= 2.0f && !controls.splitScreenEnabled
-            val scale = if (useRoi) RenderScale.ROI_TILE_1TO1 else RenderScale.PROXY_2MP
-            val roi = if (useRoi) {
-                DarkroomMath.computeRoiRect(
+            val useZoomRoi = controls.zoomScale >= 2.0f && !controls.splitScreenEnabled
+            val useFocalCrop = !useZoomRoi && controls.cropFactor > 1.02f && !controls.splitScreenEnabled
+            val scale = if (useZoomRoi || useFocalCrop) RenderScale.ROI_TILE_1TO1 else RenderScale.PROXY_2MP
+            val roi = when {
+                useZoomRoi -> DarkroomMath.computeRoiRect(
                     fullWidth = meta.width,
                     fullHeight = meta.height,
                     zoomScale = controls.zoomScale,
                     panNormX = controls.panNormX,
                     panNormY = controls.panNormY
                 )
-            } else {
-                com.agxdarkroom.nativebridge.RoiRect()
+                useFocalCrop -> com.agxdarkroom.camera.CameraCoordinateMapper.computeCenteredCropRoi(
+                    fullWidth = meta.width,
+                    fullHeight = meta.height,
+                    cropFactor = controls.cropFactor
+                )
+                else -> com.agxdarkroom.nativebridge.RoiRect()
             }
 
             _uiState.update {
@@ -402,13 +418,15 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             }
             _uiState.update { it.copy(isExporting = true, statusBanner = "Exporting $label...") }
             val req = _uiState.value.controls.toRenderRequest()
+            val crop = _uiState.value.controls.cropFactor
             val outcome = withContext(Dispatchers.IO) {
                 HeicP3Exporter.exportFullResHeicP3(
                     context = app,
                     pipeline = pipeline,
                     request = req,
                     priority = GpuPriority.FOREGROUND_DARKROOM,
-                    bitDepthMode = mode
+                    bitDepthMode = mode,
+                    cropFactor = crop
                 )
             }
             _uiState.update {
@@ -438,11 +456,12 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             val req = _uiState.value.controls.toRenderRequest()
+            val crop = _uiState.value.controls.cropFactor
             val outcome = withContext(Dispatchers.IO) {
                 if (shareAfter) {
-                    JpegSrgbExporter.exportForShare(app, pipeline, req)
+                    JpegSrgbExporter.exportForShare(app, pipeline, req, cropFactor = crop)
                 } else {
-                    JpegSrgbExporter.exportToGallery(app, pipeline, req)
+                    JpegSrgbExporter.exportToGallery(app, pipeline, req, cropFactor = crop)
                 }
             }
             val shareIntent = if (shareAfter && outcome.ok && outcome.uri != null) {

@@ -1,19 +1,51 @@
 package com.agxdarkroom.camera
 
+import com.agxdarkroom.nativebridge.RoiRect
 import kotlin.math.abs
+import kotlin.math.roundToInt
+
+enum class FocalLengthPreset(val label: String, val equivMm: Int, val cropFactor: Float) {
+    MM_23("23mm", 23, 1.0f),
+    MM_28("28mm", 28, 28f / 23f),
+    MM_35("35mm", 35, 35f / 23f),
+    MM_50("50mm", 50, 50f / 23f);
+
+    companion object {
+        const val BASE_MAIN_EQUIV_MM = 23f
+        val DEFAULT_35MM_CROP: Float = MM_35.cropFactor
+
+        fun formatEquivMm(cropFactor: Float, baseEquivMm: Float = BASE_MAIN_EQUIV_MM): String {
+            return "${(baseEquivMm * cropFactor.coerceAtLeast(1.0f)).roundToInt()}mm"
+        }
+    }
+}
 
 /**
  * Pure Kotlin geometry helpers for the Direct Camera2 live viewfinder:
  * 1. Computes aspect-preserving fit-center NDC scale so 4:3 RAW previews are never stretched on tall displays.
- * 2. Maps screen tap coordinates into normalized preview-frame coordinates (rejecting black letterbox taps).
+ * 2. Maps screen tap coordinates into normalized preview-frame coordinates (accounting for digital crop zoom).
  * 3. Rotates portrait UI coordinates into Camera2 SENSOR_INFO_ACTIVE_ARRAY_SIZE coordinates for 0/90/180/270 deg
  *    sensor orientations (including front-camera horizontal mirroring).
+ * 4. Computes centered even-aligned linear RAW crop ROIs for 28mm / 35mm / 50mm non-destructive framing.
  */
 object CameraCoordinateMapper {
 
     data class AspectFitScale(val scaleX: Float, val scaleY: Float)
 
     data class NormPoint(val x: Float, val y: Float)
+
+    fun computeCenteredCropRoi(fullWidth: Int, fullHeight: Int, cropFactor: Float): RoiRect {
+        if (fullWidth <= 0 || fullHeight <= 0) return RoiRect()
+        val factor = cropFactor.coerceIn(1.0f, 4.0f)
+        if (factor <= 1.02f) {
+            return RoiRect(0, 0, fullWidth, fullHeight)
+        }
+        val cropW = ((fullWidth / factor).roundToInt() and 1.inv()).coerceIn(64, fullWidth)
+        val cropH = ((fullHeight / factor).roundToInt() and 1.inv()).coerceIn(64, fullHeight)
+        val x = (((fullWidth - cropW) / 2) and 1.inv()).coerceIn(0, fullWidth - cropW)
+        val y = (((fullHeight - cropH) / 2) and 1.inv()).coerceIn(0, fullHeight - cropH)
+        return RoiRect(x = x, y = y, width = cropW, height = cropH)
+    }
 
     fun displayedPreviewAspect(
         bufferWidth: Int,
@@ -64,7 +96,8 @@ object CameraCoordinateMapper {
         viewportHeight: Int,
         bufferWidth: Int,
         bufferHeight: Int,
-        sensorOrientation: Int
+        sensorOrientation: Int,
+        zoomFactor: Float = 1.0f
     ): NormPoint? {
         if (viewportWidth <= 0 || viewportHeight <= 0) return null
         val scale = computeFitCenterScale(
@@ -77,9 +110,12 @@ object CameraCoordinateMapper {
         if (tapX < left || tapX > left + contentW || tapY < top || tapY > top + contentH) {
             return null
         }
+        val rawX = ((tapX - left) / contentW).coerceIn(0f, 1f)
+        val rawY = ((tapY - top) / contentH).coerceIn(0f, 1f)
+        val z = zoomFactor.coerceAtLeast(1.0f)
         return NormPoint(
-            x = ((tapX - left) / contentW).coerceIn(0f, 1f),
-            y = ((tapY - top) / contentH).coerceIn(0f, 1f)
+            x = ((rawX - 0.5f) / z + 0.5f).coerceIn(0f, 1f),
+            y = ((rawY - 0.5f) / z + 0.5f).coerceIn(0f, 1f)
         )
     }
 

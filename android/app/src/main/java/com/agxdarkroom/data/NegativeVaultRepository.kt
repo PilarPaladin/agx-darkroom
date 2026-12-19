@@ -24,7 +24,8 @@ class NegativeVaultRepository(
 
     suspend fun recordCapturedNegative(
         capture: RawCaptureResult,
-        stock: FilmStock
+        stock: FilmStock,
+        cropFactor: Float = 1.0f
     ): Long {
         val autoDevelop = preferences.autoDevelopEnabled
         val entity = NegativeEntity(
@@ -37,6 +38,7 @@ class NegativeVaultRepository(
             iso = capture.iso,
             fNumber = capture.fNumber,
             focalLengthMm = capture.focalLengthMm,
+            cropFactor = cropFactor.coerceIn(1.0f, 4.0f),
             fileSizeBytes = capture.dngFile.length(),
             isPinned = false,
             autoDevelopStatus = if (autoDevelop) {

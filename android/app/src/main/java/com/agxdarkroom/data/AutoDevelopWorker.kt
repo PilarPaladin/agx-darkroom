@@ -94,7 +94,8 @@ class AutoDevelopWorker(
             pipeline = bgPipeline,
             request = baseRequest,
             priority = GpuPriority.BACKGROUND_AUTODEVELOP,
-            bitDepthMode = com.agxdarkroom.export.HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
+            bitDepthMode = com.agxdarkroom.export.HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3,
+            cropFactor = entity.cropFactor
         )
 
         if (app.pipelineManager.isForegroundActive() || bgPipeline.isForegroundActive()) {
