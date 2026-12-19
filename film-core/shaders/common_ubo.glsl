@@ -206,20 +206,21 @@ vec3 evalPrintLinearAcescg(vec3 density, FilmStockData stock, bool pureAnalogEnl
     bool isMono = stock.stockMeta.y > 0.5;
     bool isSlide = stock.stockMeta.z > 0.5;
 
-    vec3 dWork = density;
-    if (pureAnalogEnlarger && !isMono) {
-        // Dichroic CMY enlarger head filtration adjusts negative channel transmittance
-        dWork += enlargerCmy * 0.32;
-    }
-
     vec3 dMid = 0.5 * (stock.hdDMin.rgb + stock.hdDMax.rgb);
     float printGamma = stock.printCurveParams.x;
     float printExp = stock.printCurveParams.y;
     float blackPt = stock.printCurveParams.z;
     float toeSoft = stock.printCurveParams.w;
 
-    vec3 signedDelta = isSlide ? -(dWork - dMid) : (dWork - dMid);
+    vec3 signedDelta = isSlide ? -(density - dMid) : (density - dMid);
     vec3 v = signedDelta * printGamma + vec3(printExp);
+
+    if (pureAnalogEnlarger && !isMono) {
+        // True subtractive dichroic CMY enlarger filtration in print-light space:
+        // +C cuts Red (cooler/cyan print), +M cuts Green (magenta print), +Y cuts Blue (warmer/yellow print).
+        // Range +-0.65 log units gives full authority to neutralize warm indoor tungsten casts on 5500K film.
+        v -= enlargerCmy * 0.65;
+    }
 
     // Filmic paper reflectance curve anchored at linear 0.18 when v = 0 (pivot = 4.555)
     vec3 p10 = pow(vec3(10.0), clamp(v, vec3(-4.0), vec3(4.0)));

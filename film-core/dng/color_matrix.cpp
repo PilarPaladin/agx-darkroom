@@ -183,6 +183,29 @@ std::pair<double, double> cctToXy(double kelvin) {
     return {x, y};
 }
 
+// CIE 1931 Daylight D-series illuminant locus (accurate for daylight film stocks like 5500K D55,
+// sitting at Duv ~ +0.0032 instead of Planckian Duv = 0; smoothly blends to Planckian below 4500K
+// for 3200K tungsten emulsions like CineStill 800T).
+std::pair<double, double> stockIlluminantToXy(double kelvin) {
+    const double T = std::clamp(kelvin, 1667.0, 25000.0);
+    if (T <= 3500.0) {
+        return cctToXy(T);
+    }
+    const double invT = 1000.0 / T;
+    const double invT2 = invT * invT;
+    const double invT3 = invT2 * invT;
+    const double xD = (T <= 7000.0)
+        ? (-4.6070 * invT3 + 2.9678 * invT2 + 0.09911 * invT + 0.244063)
+        : (-2.0064 * invT3 + 1.9018 * invT2 + 0.24748 * invT + 0.237040);
+    const double yD = -3.000 * xD * xD + 2.870 * xD - 0.275;
+    if (T >= 4500.0) {
+        return {xD, yD};
+    }
+    const auto [xP, yP] = cctToXy(T);
+    const double t = (T - 3500.0) / 1000.0;
+    return {xP + (xD - xP) * t, yP + (yD - yP) * t};
+}
+
 // Convert xy <-> CIE 1960 UCS (u, v) for accurate perpendicular tint (Duv) shifting.
 std::pair<double, double> xyToUv60(double x, double y) {
     const double denom = -2.0 * x + 12.0 * y + 3.0;
@@ -440,11 +463,25 @@ ColorTransformResult computeCameraToAcescg(const DngMetadata& meta,
     Vec3 activeNeutral = asShotNeutral;
 
     if (assistedMode) {
-        // Darkroom UI sends tintShift in [-1.0, +1.0] (mapped to [-0.035, +0.035] Duv);
-        // also support [-100, +100] CLI values smoothly by scaling values > 1.5 by 0.00035.
+        // Assisted / Stock-Native Mode:
+        // - For tungsten-balanced stocks (e.g. 3200K CineStill 800T), gently preserve 32% of the
+        //   mired difference relative to stockNativeKelvin so daylight retains 800T's cool cinema
+        //   signature while tungsten stays balanced.
+        // - Darkroom UI sends tintShift in [-1.0, +1.0] (mapped to [-0.035, +0.035] Duv);
+        //   also support [-100, +100] CLI values smoothly by scaling values > 1.5 by 0.00035.
+        double baseKelvin = sceneKelvin;
+        bool applyStockShift = false;
+        if (stockNativeKelvin > 1800.0f && stockNativeKelvin < 4500.0f) {
+            const double miredScene = 1e6 / std::clamp(sceneKelvin, 1800.0, 25000.0);
+            const double miredStock = 1e6 / std::clamp(static_cast<double>(stockNativeKelvin), 1800.0, 25000.0);
+            const double miredBlended = miredScene + (miredStock - miredScene) * 0.32;
+            baseKelvin = std::clamp(1e6 / miredBlended, 1800.0, 25000.0);
+            applyStockShift = std::fabs(baseKelvin - sceneKelvin) > 25.0;
+        }
+
         const bool hasUserShift = (std::fabs(tempShiftKelvin) > 1e-3f) || (std::fabs(tintShift) > 1e-4f);
-        if (hasUserShift && hasAnyCm) {
-            evalKelvin = std::clamp(sceneKelvin + static_cast<double>(tempShiftKelvin), 1800.0, 25000.0);
+        if ((hasUserShift || applyStockShift) && hasAnyCm) {
+            evalKelvin = std::clamp(baseKelvin + static_cast<double>(tempShiftKelvin), 1800.0, 25000.0);
             const double duvDelta = (std::fabs(tintShift) <= 1.5f)
                 ? (static_cast<double>(tintShift) * 0.035)
                 : (static_cast<double>(tintShift) * 0.00035);
@@ -459,10 +496,11 @@ ColorTransformResult computeCameraToAcescg(const DngMetadata& meta,
             }
         }
     } else {
-        // Pure Analog Mode: bypass AsShotNeutral, use stock native balance (e.g. 5500K or 3200K)
+        // Pure Analog Mode: bypass AsShotNeutral, use stock native illuminant on true CIE Daylight
+        // D-series locus (e.g. D55 at 5500K, Duv~+0.0032) or Planckian locus for 3200K tungsten.
         evalKelvin = std::clamp(static_cast<double>(stockNativeKelvin), 1800.0, 25000.0);
         if (hasAnyCm) {
-            const auto [sx, sy] = cctToXy(evalKelvin);
+            const auto [sx, sy] = stockIlluminantToXy(evalKelvin);
             const Vec3 stockXyz = xyToXyz(sx, sy);
             const Mat3 xyzToCam = mulMat3(getInterpolatedCC(evalKelvin), getInterpolatedCM(evalKelvin));
             const Vec3 stockCamNeutral = mulMat3Vec3(xyzToCam, stockXyz);
