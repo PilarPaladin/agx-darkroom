@@ -45,7 +45,7 @@
     2. **`Light`** — Custom One UI **horizontal tick-mark ruler dial** with subtle haptic detents for Push/Pull EV (`-3.0 .. +3.0 EV`).
     3. **`Color`** — Compact segmented pill (`Assisted` / `Pure Analog`) + One UI tick-rulers for Temp/Tint (Assisted) or subtractive C / M / Y Enlarger (Pure Analog).
     4. **`Optics`** — One UI tick-rulers for Halation & Grain + `23/28/35/50mm` framing pills.
-    5. **`Physics`** — `Hybrid` vs `Monte Carlo` selector, Split-Screen Wipe toggle, X-Ray stage pills (`Final`, `Linear RAW`, `Halation`, `Density`), and expandable **Live Bath Telemetry** card.
+    5. **`Physics`** — `Hybrid` vs `Monte Carlo` selector, Split-Screen Wipe toggle, X-Ray stage pills (`Final`, `Linear RAW`, `Halation`, `Density`), **3D Grain Microscope** button, and expandable **Live Bath Telemetry** card.
 
 ### 1.5 Full-Frame Layer-by-Layer 1:1 Direct Monte Carlo (~14.7B Unique Crystals)
 - **True 1:1 Physical Crystal Population (No Downscaled Crystal Budget):**
@@ -75,6 +75,17 @@
   3. **Dynamic Device EXIF Fallback (`android-camera-data`):** Replace `"samsung" / "SM-S916B"` synthetic fallback with `Build.MANUFACTURER` / `Build.MODEL`.
   4. **Graceful HAL Lens Discovery:** Any physical lens exposing `REQUEST_AVAILABLE_CAPABILITIES_RAW` + `RAW_SENSOR` (e.g. S23 Ultra 12MP binned HP2 or unlocked secondary lenses) auto-registers; HAL-locked lenses skip cleanly with zero crashes.
 
+### 1.8 Interactive 3D Grain Microscope (Emulsion Cross-Section Inspector)
+- **Physical Micron Coordinate Contract (Locked in Pass 3B from Day 1):**
+  - Anchor Pass 3B crystal generation to physical 35mm film coordinates (**`36,000 × 24,000 µm`** XY) and true 3-layer emulsion Z-depth (**`Red · base 0–3 µm`**, **`Green · mid 4–7 µm`**, **`Blue · lens 8–11 µm`**) using the deterministic `PCG32` + `Erlang-4` crystal hash.
+- **One-Tap Button in Darkroom (`Physics` tray / top bar) → Real-Time 60–120 fps 3D Microscope:**
+  - Samples a microscopic **`~60×60 µm`** patch of the photo's cached Pass 2 Linear ACEScg exposure (`uPass2Out`) via a fast Vulkan compute pass running the **exact same Pass 3B crystal hash**, emitting the **~10,000–25,000 actual 3D crystals** `(x_µm, y_µm, z_µm, radius_µm, layer, exposed, dyeOpacity)` at that exact point on the negative.
+  - Renders an interactive 3D emulsion slab (GLES3 / Vulkan instanced renderer) with Samsung One UI styling:
+    - **Modes:** `Photo | Grain` top toggle; **`Crystals`** (crisp 3D silver-halide grains) vs. **`Dye clouds`** (overlapping translucent Gaussian dye clouds).
+    - **Camera Views:** `3D` (free drag-to-orbit + pinch-to-zoom `100×–800×`), `Top`, `Side` (cross-section), `Orbit` (auto-turntable).
+    - **Layer Filters & Toggles:** `All layers` / `Red (0–3 µm)` / `Green (4–7 µm)` / `Blue (8–11 µm)`, **`Show negative`** (true C/M/Y dyes vs. R/G/B), and **`Unexposed crystals`** (dormant crystals that didn't hit the 4-photon `Erlang-4` threshold).
+    - **HUD:** Top-left zoom + 3-layer Z-depth legend, bottom-left dynamic **`10 µm` physical scale bar**, bottom-right **`Full frame` crosshair minimap** (tap/drag to inspect any part of the photo live), and `-` / `+` zoom buttons.
+
 ---
 
 ## 2. Next-Session Swarm Roster & Strict File Ownership
@@ -101,6 +112,7 @@ Launch a **lean 5-agent swarm** with zero overlapping file writes *(token-effici
 3. **Commit 2 (`feat(camera,roll): auto-rotate EXIF, virtual-only Film Roll negative thumbnails, and Room edit recipes`):** Land `android-camera-data` changes + JUnit tests.
 4. **Phase 2 (`android-ui-oneui`):** Consume `ui-researcher` icons + `android-camera-data` + `vulkan-engineer` progressive callback to deliver the full Samsung One UI Camera, Film Roll, and Darkroom overhaul.
 5. **Commit 3 (`feat(ui): Samsung One UI overhaul for Camera, Film Roll negative lightbox, and Darkroom editor`):** Land `android-ui-oneui` + `ui-researcher` icons after `verifier` signs off on full APK build, JUnit tests, and live S23+ hardware test!
+6. **Commit 4 (`feat(microscope): interactive 3D Grain & Dye-Cloud Microscope from deterministic Pass 3B crystal hash`):** Add the real-time 60–120 fps 3D Emulsion Microscope compute sampler (`film-core/`) + interactive 3D slab viewer & One UI controls (`android/`), launched directly from the Darkroom `Microscope` button and verified on S23+.
 
 ---
 
