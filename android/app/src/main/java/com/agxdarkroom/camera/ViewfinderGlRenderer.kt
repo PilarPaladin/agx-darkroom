@@ -33,6 +33,12 @@ class ViewfinderGlRenderer(
 
     private var viewportWidth = 1
     private var viewportHeight = 1
+    @Volatile
+    private var previewBufferWidth = 1920
+    @Volatile
+    private var previewBufferHeight = 1440
+    @Volatile
+    private var previewSensorOrientation = 90
     private val stMatrix = FloatArray(16)
 
     private val frameDirty = AtomicBoolean(false)
@@ -45,6 +51,7 @@ class ViewfinderGlRenderer(
     var focusPeakingThreshold: Float = 0.22f
 
     private var uStMatrixLoc = -1
+    private var uAspectScaleLoc = -1
     private var uCameraTexLoc = -1
     private var uLutTexLoc = -1
     private var uTexelSizeLoc = -1
@@ -74,10 +81,32 @@ class ViewfinderGlRenderer(
         pendingLut.set(lut)
     }
 
+    fun setPreviewGeometry(bufferWidth: Int, bufferHeight: Int, sensorOrientation: Int) {
+        if (bufferWidth > 0 && bufferHeight > 0) {
+            previewBufferWidth = bufferWidth
+            previewBufferHeight = bufferHeight
+            previewSensorOrientation = sensorOrientation
+            surfaceTexture?.setDefaultBufferSize(bufferWidth, bufferHeight)
+        }
+    }
+
+    fun mapTapToPreviewNorm(tapX: Float, tapY: Float, viewW: Int, viewH: Int): CameraCoordinateMapper.NormPoint? {
+        return CameraCoordinateMapper.mapViewportTapToPreviewNorm(
+            tapX = tapX,
+            tapY = tapY,
+            viewportWidth = viewW,
+            viewportHeight = viewH,
+            bufferWidth = previewBufferWidth,
+            bufferHeight = previewBufferHeight,
+            sensorOrientation = previewSensorOrientation
+        )
+    }
+
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         uStMatrixLoc = GLES30.glGetUniformLocation(program, "uStMatrix")
+        uAspectScaleLoc = GLES30.glGetUniformLocation(program, "uAspectScale")
         uCameraTexLoc = GLES30.glGetUniformLocation(program, "uCameraTex")
         uLutTexLoc = GLES30.glGetUniformLocation(program, "uLutTex")
         uTexelSizeLoc = GLES30.glGetUniformLocation(program, "uTexelSize")
@@ -150,8 +179,16 @@ class ViewfinderGlRenderer(
             }
         }
 
+        val aspectScale = CameraCoordinateMapper.computeFitCenterScale(
+            viewportWidth = viewportWidth,
+            viewportHeight = viewportHeight,
+            bufferWidth = previewBufferWidth,
+            bufferHeight = previewBufferHeight,
+            sensorOrientation = previewSensorOrientation
+        )
         GLES30.glUseProgram(program)
         GLES30.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
+        GLES30.glUniform2f(uAspectScaleLoc, aspectScale.scaleX, aspectScale.scaleY)
         GLES30.glUniform2f(uTexelSizeLoc, 1.0f / viewportWidth.toFloat(), 1.0f / viewportHeight.toFloat())
         GLES30.glUniform1i(uPeakingEnabledLoc, if (focusPeakingEnabled) 1 else 0)
         GLES30.glUniform1f(uPeakingThresholdLoc, focusPeakingThreshold)
@@ -210,9 +247,10 @@ class ViewfinderGlRenderer(
 layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec2 aUv;
 uniform mat4 uStMatrix;
+uniform vec2 uAspectScale;
 out vec2 vUv;
 void main() {
-    gl_Position = vec4(aPos, 0.0, 1.0);
+    gl_Position = vec4(aPos * uAspectScale, 0.0, 1.0);
     vUv = (uStMatrix * vec4(aUv, 0.0, 1.0)).xy;
 }
 """

@@ -63,7 +63,8 @@ data class RawCaptureResult(
 class Camera2RawController(
     private val context: Context,
     private val onRawCaptured: (RawCaptureResult) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onPreviewGeometryChanged: (width: Int, height: Int, sensorOrientation: Int) -> Unit = { _, _, _ -> }
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private var bgThread: HandlerThread? = null
@@ -77,6 +78,7 @@ class Camera2RawController(
     private var activeLens: VerifiedRawLens? = null
     private var activeCharacteristics: CameraCharacteristics? = null
     private var currentConfig = Manual3AConfig()
+    private var activeMeteringRegion: MeteringRectangle? = null
 
     // Strict SENSOR_TIMESTAMP pairing maps for RAW_SENSOR Image <-> TotalCaptureResult
     private val pendingImages = ConcurrentHashMap<Long, Image>()
@@ -98,11 +100,25 @@ class Camera2RawController(
         previewSurface = surface
 
         val charId = lens.physicalCameraId ?: lens.logicalCameraId
-        activeCharacteristics = try {
+        val chars = try {
             cameraManager.getCameraCharacteristics(charId)
         } catch (_: Throwable) {
             cameraManager.getCameraCharacteristics(lens.logicalCameraId)
         }
+        activeCharacteristics = chars
+        activeMeteringRegion = null
+
+        // Select an aspect-matched 4:3 preview size supported by this exact sensor
+        val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val previewSizes = streamMap?.getOutputSizes(android.graphics.SurfaceTexture::class.java)
+            ?.map { it.width to it.height }
+            ?: emptyList()
+        val (prevW, prevH) = CameraCoordinateMapper.choosePreviewSize(
+            availableSizes = previewSizes,
+            rawWidth = lens.rawMaxWidth,
+            rawHeight = lens.rawMaxHeight
+        )
+        onPreviewGeometryChanged(prevW, prevH, lens.sensorOrientation)
 
         try {
             cameraManager.openCamera(
@@ -188,6 +204,9 @@ class Camera2RawController(
     }
 
     fun updateManual3A(config: Manual3AConfig) {
+        if (config.manualFocusEnabled && !currentConfig.manualFocusEnabled) {
+            activeMeteringRegion = null
+        }
         currentConfig = config
         startRepeatingPreview()
     }
@@ -197,10 +216,17 @@ class Camera2RawController(
         val session = captureSession ?: return
         val surface = previewSurface ?: return
         val chars = activeCharacteristics ?: return
+        val lens = activeLens ?: return
         val activeArray: Rect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
 
-        val cx = (normX.coerceIn(0f, 1f) * activeArray.width()).toInt()
-        val cy = (normY.coerceIn(0f, 1f) * activeArray.height()).toInt()
+        val sensorNorm = CameraCoordinateMapper.mapViewToSensorNorm(
+            normX = normX,
+            normY = normY,
+            sensorOrientation = lens.sensorOrientation,
+            isFrontFacing = lens.facing == LensFacing.FRONT
+        )
+        val cx = (sensorNorm.x * activeArray.width()).toInt()
+        val cy = (sensorNorm.y * activeArray.height()).toInt()
         val halfW = (activeArray.width() * 0.08f).toInt().coerceAtLeast(64)
         val halfH = (activeArray.height() * 0.08f).toInt().coerceAtLeast(64)
         val rect = Rect(
@@ -210,15 +236,21 @@ class Camera2RawController(
             (cy + halfH).coerceAtMost(activeArray.height())
         )
         val region = MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+        activeMeteringRegion = region
 
         try {
+            // Update repeating preview so AE/AF regions persist instead of snapping back to center
+            startRepeatingPreview()
+
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(surface)
             apply3AToRequest(builder, currentConfig.copy(manualFocusEnabled = false))
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
-            builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+            if (lens.minFocusDistance > 0f) {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            }
             builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
             session.capture(builder.build(), null, bgHandler)
         } catch (t: Throwable) {
             Log.w(TAG, "Tap-to-focus failed: ${t.message}")
@@ -289,16 +321,19 @@ class Camera2RawController(
     }
 
     private fun apply3AToRequest(builder: CaptureRequest.Builder, cfg: Manual3AConfig) {
-        // Lock zoom ratio to 1.0x so logical multi-camera HAL never switches sensors
-        builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f)
+        // Only force logical zoom=1.0x when no explicit physical camera ID is bound
+        // (avoids conflicting with setPhysicalCameraId on 0.6x ultrawide).
+        if (activeLens?.physicalCameraId == null) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f)
+        }
         builder.set(
             CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
             CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
         )
 
+        val lens = activeLens
         if (cfg.manualExposureEnabled) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-            val lens = activeLens
             val clampedIso = cfg.analogIso.coerceIn(lens?.isoMin ?: 50, lens?.isoMax ?: 3200)
             val clampedExp = cfg.shutterTimeNs.coerceIn(
                 lens?.exposureNsMin ?: 100_000L,
@@ -308,24 +343,32 @@ class Camera2RawController(
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedExp)
         } else {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-            val lens = activeLens
             val clampedEv = cfg.evCompSteps.coerceIn(lens?.evRangeMin ?: -20, lens?.evRangeMax ?: 20)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv)
             builder.set(CaptureRequest.CONTROL_AE_LOCK, cfg.aeLocked)
+            activeMeteringRegion?.let { region ->
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+            }
         }
 
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
         builder.set(CaptureRequest.CONTROL_AWB_LOCK, cfg.awbLocked)
 
-        if (cfg.manualFocusEnabled) {
+        val supportsFocusControl = (lens?.minFocusDistance ?: 0f) > 0f
+        if (!supportsFocusControl) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-            val maxDiopters = activeLens?.minFocusDistance ?: 10f
+        } else if (cfg.manualFocusEnabled) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            val maxDiopters = lens?.minFocusDistance ?: 10f
             builder.set(
                 CaptureRequest.LENS_FOCUS_DISTANCE,
                 cfg.focusDistanceDiopters.coerceIn(0f, maxDiopters.coerceAtLeast(0f))
             )
         } else {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            activeMeteringRegion?.let { region ->
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+            }
         }
     }
 

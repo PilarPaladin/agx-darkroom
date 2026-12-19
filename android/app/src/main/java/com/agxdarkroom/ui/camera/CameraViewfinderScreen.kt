@@ -117,7 +117,11 @@ fun CameraViewfinderScreen(
                     }
                 }
             },
-            onError = { err -> statusText = err }
+            onError = { err -> statusText = err },
+            onPreviewGeometryChanged = { w, h, orient ->
+                renderer.setPreviewGeometry(w, h, orient)
+                glViewRef?.requestRender()
+            }
         )
     }
 
@@ -236,10 +240,14 @@ fun CameraViewfinderScreen(
                             onRequestCameraPermission()
                             return@detectTapGestures
                         }
+                        val previewPt = renderer.mapTapToPreviewNorm(
+                            tapX = offset.x,
+                            tapY = offset.y,
+                            viewW = size.width,
+                            viewH = size.height
+                        ) ?: return@detectTapGestures
                         focusReticle = offset
-                        val nx = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        val ny = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
-                        controller.triggerTapToFocusAndMeter(nx, ny)
+                        controller.triggerTapToFocusAndMeter(previewPt.x, previewPt.y)
                         scope.launch {
                             delay(1200)
                             focusReticle = null
