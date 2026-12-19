@@ -32,6 +32,36 @@ float dualExpWeight(float absD, float rInner, float rOuter, float outerW) {
     return mix(wIn, wOut, outerW);
 }
 
+// Evaluates subtle layer-dependent optical emulsion turbidity (gelatin MTF scatter):
+// Physically, Red sits deepest under ~15um of scattering emulsion gelatin (softest MTF),
+// Green sits in the middle, and Blue sits on top (sharpest), naturally softening 1-2px
+// digital smartphone sensor edges before silver-halide exposure without losing real detail.
+vec3 sampleOpticalTurbidity(ivec2 coord) {
+    ivec2 maxCoord = ivec2(int(pc.width) - 1, int(pc.height) - 1);
+    vec3 c00 = max(imageLoad(uSceneIn, coord).rgb, vec3(0.0));
+
+    float scale = clamp(pc.effectiveShortEdge / 3000.0, 0.35, 1.0);
+    bool isMono = stock.stockMeta.y > 0.5;
+    // Per-layer cardinal and diagonal gelatin scatter weights (R > G > B)
+    vec3 wCard = isMono ? vec3(0.055 * scale) : (vec3(0.082, 0.062, 0.042) * scale);
+    vec3 wDiag = isMono ? vec3(0.018 * scale) : (vec3(0.030, 0.022, 0.014) * scale);
+    vec3 wCenter = vec3(1.0) - 4.0 * (wCard + wDiag);
+
+    vec3 cardSum =
+        max(imageLoad(uSceneIn, clamp(coord + ivec2( 1,  0), ivec2(0), maxCoord)).rgb, vec3(0.0)) +
+        max(imageLoad(uSceneIn, clamp(coord + ivec2(-1,  0), ivec2(0), maxCoord)).rgb, vec3(0.0)) +
+        max(imageLoad(uSceneIn, clamp(coord + ivec2( 0,  1), ivec2(0), maxCoord)).rgb, vec3(0.0)) +
+        max(imageLoad(uSceneIn, clamp(coord + ivec2( 0, -1), ivec2(0), maxCoord)).rgb, vec3(0.0));
+
+    vec3 diagSum =
+        max(imageLoad(uSceneIn, clamp(coord + ivec2( 1,  1), ivec2(0), maxCoord)).rgb, vec3(0.0)) +
+        max(imageLoad(uSceneIn, clamp(coord + ivec2(-1,  1), ivec2(0), maxCoord)).rgb, vec3(0.0)) +
+        max(imageLoad(uSceneIn, clamp(coord + ivec2( 1, -1), ivec2(0), maxCoord)).rgb, vec3(0.0)) +
+        max(imageLoad(uSceneIn, clamp(coord + ivec2(-1, -1), ivec2(0), maxCoord)).rgb, vec3(0.0));
+
+    return max(c00 * wCenter + cardSum * wCard + diagSum * wDiag, vec3(0.0));
+}
+
 void main() {
     ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
     if (coord.x >= int(pc.width) || coord.y >= int(pc.height)) {
@@ -41,7 +71,7 @@ void main() {
     float combinedStrength = pc.userStrength * stock.halationParams.y;
     if (combinedStrength <= 1e-4) {
         if (pc.passStage == 1u) {
-            vec3 scene = imageLoad(uSceneIn, coord).rgb;
+            vec3 scene = sampleOpticalTurbidity(coord);
             imageStore(uOut, coord, vec4(scene, 1.0));
         } else {
             imageStore(uOut, coord, vec4(0.0));
@@ -94,7 +124,7 @@ void main() {
         float scatterEnergy = dot(vBlur, vec3(0.45, 0.40, 0.15));
         vec3 backReflect = mix(vBlur, vec3(scatterEnergy), 0.35) * stock.halationTint.rgb * combinedStrength;
 
-        vec3 scene = imageLoad(uSceneIn, coord).rgb;
+        vec3 scene = sampleOpticalTurbidity(coord);
         imageStore(uOut, coord, vec4(max(scene + backReflect, vec3(0.0)), 1.0));
     }
 }

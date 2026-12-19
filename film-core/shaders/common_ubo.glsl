@@ -222,12 +222,27 @@ vec3 evalPrintLinearAcescg(vec3 density, FilmStockData stock, bool pureAnalogEnl
         v -= enlargerCmy * 0.65;
     }
 
-    // Filmic paper reflectance curve anchored at linear 0.18 when v = 0 (pivot = 4.555)
-    vec3 p10 = pow(vec3(10.0), clamp(v, vec3(-4.0), vec3(4.0)));
-    vec3 lin = blackPt + (1.0 - blackPt) * (p10 / (p10 + vec3(4.555556)));
+    // AgX-style spectral inset before highlight shoulder: smoothly attenuates high-exposure
+    // chromaticity along a natural filmic path-to-white (prevents harsh digital highlight saturation).
+    if (!isMono) {
+        float vMean = dot(v, vec3(0.28, 0.56, 0.16));
+        float hiWeight = smoothstep(0.05, 1.35, vMean) * (isSlide ? 0.24 : 0.34);
+        vec3 insetV = vec3(
+            0.84 * v.r + 0.11 * v.g + 0.05 * v.b,
+            0.06 * v.r + 0.86 * v.g + 0.08 * v.b,
+            0.04 * v.r + 0.09 * v.g + 0.87 * v.b
+        );
+        v = mix(v, insetV, hiWeight);
+    }
 
-    // Gentle paper toe roll-off
-    lin = max(lin - vec3(blackPt * toeSoft), vec3(0.0)) / max(1.0 - blackPt * toeSoft, 0.5);
+    // Filmic paper reflectance S-curve (anchored around luminous mid-gray ~0.18..0.22 when v = 0,
+    // with creamy highlight shoulder up to ~0.97 and rich RA-4 / silver-gelatin shadow toe).
+    vec3 p10 = pow(vec3(10.0), clamp(v, vec3(-4.0), vec3(4.0)));
+    vec3 lin = blackPt + (1.0 - blackPt) * (p10 / (p10 + vec3(3.65)));
+
+    // Smooth photographic paper toe lift/roll-off (preserves shadow texture without crushing flat)
+    float toeFloor = blackPt * (1.0 - 0.65 * toeSoft);
+    lin = max(lin - vec3(blackPt * toeSoft * 0.45), vec3(toeFloor)) / max(1.0 - blackPt * toeSoft * 0.45, 0.6);
 
     if (isMono) {
         float lum = lin.g;
@@ -235,11 +250,21 @@ vec3 evalPrintLinearAcescg(vec3 density, FilmStockData stock, bool pureAnalogEnl
         return max(vec3(lum * (1.0 + warm), lum, lum * (1.0 - warm * 1.2)), vec3(0.0));
     }
 
+    // Stock-specific subtractive dye color separation (RA-4 / Kodak 2383 / E-6 spectral response)
     vec3 graded = vec3(
         dot(stock.dyeMatrixRow0.rgb, lin),
         dot(stock.dyeMatrixRow1.rgb, lin),
         dot(stock.dyeMatrixRow2.rgb, lin)
     );
+    graded = max(graded, vec3(0.0));
+
+    // Gentle highlight path-to-white purity recovery (keeps crisp creamy highlights without muddiness)
+    float lum = dot(graded, vec3(0.2722287, 0.6740818, 0.0536895));
+    float hlDesat = smoothstep(0.62, 1.05, lum) * (isSlide ? 0.16 : 0.28);
+    // Warm ivory paper-white highlight roll for C-41 negatives vs cool crisp white for E-6 slide
+    vec3 paperWhite = isSlide ? vec3(0.99, 1.00, 1.01) : vec3(1.015, 1.002, 0.975);
+    graded = mix(graded, vec3(lum) * paperWhite, hlDesat);
+
     return max(graded, vec3(0.0));
 }
 
