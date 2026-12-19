@@ -1,0 +1,107 @@
+# AgX Darkroom — v3.0 Overhaul Blueprint (One UI Identity, True Film Roll & Layer-by-Layer Physics)
+
+**Status:** Design Locked (via `/grill-me`, ready for immediate next-session swarm execution)  
+**Baseline Commit:** `e58cd0f` on `main`  
+**Target Device:** Samsung Galaxy S23+ (`SM-S916B`, Snapdragon 8 Gen 2 / Adreno 740, Android 16 / SDK 36)  
+**License:** GPL-3.0 (all bundled third-party icon assets MUST be Apache-2.0 / MIT / CC0 with attribution)
+
+---
+
+## 1. Locked Product & UX Decisions
+
+### 1.1 Launch Flow & Removal of Auto-Develop
+- **Camera-First Launch:** App opens immediately into the **Camera** screen (no persistent bottom navigation bar on Camera).
+- **Virtual Film Roll Only:** Remove `Auto-Develop` completely (no background Gallery auto-export on shutter press). Every RAW capture saves its full linear `.dng` privately into `context.filesDir/negatives/` and enqueues a lightweight negative thumbnail job only.
+- **Native Samsung Camera Navigation:** A circular **Film Roll** thumbnail sits beside the tactile shutter button (mirroring Samsung Camera). Tapping it opens **Film Roll**; tapping any shot opens **Darkroom**.
+
+### 1.2 Camera Auto-Rotate (Portrait & Landscape EXIF + UI)
+- Attach an Android `OrientationEventListener` (`0° / 90° / 180° / 270°` with hysteresis) to `CameraViewfinderScreen` & `Camera2RawController`.
+- **UI:** Smoothly animate rotation (`animateFloatAsState`) of all Camera icons/pills in place without tearing down the Camera2/GLES session (identical to Samsung Camera).
+- **Capture EXIF:** Combine `sensorOrientation` + `deviceOrientation` (`(sensorOrientation ± deviceRotation + 360) % 360`) before calling `DngCreator.setOrientation(...)` so landscape photos open upright in Film Roll, Darkroom, and Samsung Gallery.
+- **Framing Default:** Keep **35mm (`1.52×` non-destructive linear RAW crop)** as rear `1x` default with `23mm · 28mm · 35mm · 50mm` pills + pinch-to-zoom (`1×–3×`).
+
+### 1.3 "Film Roll" (Accurate Physical Negative Lightbox Contact Sheet)
+- Rename Vault → **Film Roll**.
+- **True Physical Negative Thumbnails (Fixing v2 Positive-Only Thumbnails):**
+  - Previously `AutoDevelopWorker` generated `XRayStage.FINAL` (positive prints).
+  - Replace with **`NegativeThumbnailWorker`** generating the true **physical negative thumbnail** via `XRayStage.PASS3_EMULSION_DENSITY` (**inverted orange-masked C-41 negative** for Portra 400 / CineStill 800T / Gold 200, **silver B&W negative** for Tri-X 400, and **positive E-6 slide transparency** for Velvia 50) PLUS a cached positive preview (`XRayStage.FINAL`).
+  - Provide a **1-tap Lightbox Toggle (`NEG` / `POS`)** in the Film Roll header so users can inspect authentic film strips or flip to positive previews instantly.
+- **Direct Save to Gallery from Film Roll:**
+  - Every Film Roll item / quick-viewer exposes:
+    1. **Quick Save (`Hybrid · 8b P3 HEIC`)** — fast ~150 ms Gallery-zoomable Display P3 HEIC.
+    2. **Develop Full Physics (`Monte Carlo · 8b P3 HEIC`)** — full 3-stratum Nutting/Beer-Lambert + spatial DIR Monte Carlo export with clean progress indicator.
+    3. **Share (`8b sRGB JPEG`)** — `libjpeg-turbo` with sRGB ICC + EXIF.
+    4. **Edit in Darkroom**, **Pin/Protect**, and **Delete** (preserving `AutoPurgeWorker` for unpinned negatives).
+- **Per-Negative Edit Recipe Persistence (Room v3):**
+  - Persist full `DarkroomControlsState` per negative in `NegativeEntity` (`stockId`, `wbMode`, `exposureEv`, `halationStrength`, `grainStrength`, `tempShiftK`, `tintShift`, `enlargerC/M/Y`, `cropFactor`, `emulsionMode`) so re-opening any shot restores its exact darkroom state.
+
+### 1.4 Darkroom Editor Overhaul (Samsung Gallery Photo Editor Native One UI)
+- **Photo-First Canvas (~72% Screen Real Estate):**
+  - Clean minimal top bar (`Back`, active filename/stock pill, `Split`, `X-Ray`, `Export` menu with `8b P3` / `10b P3` / `sRGB JPEG`).
+  - **Zero stacked slider clutter over the photo.**
+- **Single Bottom One UI Tool Bar (One Compact Tray Open at a Time):**
+  - Bottom horizontal icon bar with 5–6 crisp One UI icons opening **ONE** compact rounded `#17171A` tray (`~110–130 dp` height) directly above the bar:
+    1. **`Stocks`** — Compact horizontal film roll strip (smaller sleek One UI chips for Portra 400, 800T, Tri-X 400, Velvia 50, Gold 200).
+    2. **`Light`** — Custom One UI **horizontal tick-mark ruler dial** with subtle haptic detents for Push/Pull EV (`-3.0 .. +3.0 EV`).
+    3. **`Color`** — Compact segmented pill (`Assisted` / `Pure Analog`) + One UI tick-rulers for Temp/Tint (Assisted) or subtractive C / M / Y Enlarger (Pure Analog).
+    4. **`Optics`** — One UI tick-rulers for Halation & Grain + `23/28/35/50mm` framing pills.
+    5. **`Physics`** — `Hybrid` vs `Monte Carlo` selector, Split-Screen Wipe toggle, X-Ray stage pills (`Final`, `Linear RAW`, `Halation`, `Density`), and expandable **Live Bath Telemetry** card.
+
+### 1.5 Full-Frame Layer-by-Layer Monte Carlo Visualization (Physically Coupled Depth + Kinetics)
+- **Eliminate the `128×128` Spatial Tile-Slicing Animation in Darkroom:** Real photographic development happens across the **entire frame simultaneously** — never tile-by-tile and never as a crossfade.
+- **Physically Accurate Coupled Development Order (~12 Full-Frame Passes on 2 MP Proxy):**
+  - Because our Nutting / Beer-Lambert optical density equation is strictly additive across strata and crystal batches:
+    $$D_{\text{raw}}(\mathbf{x}) = 0.4343 \sum_{s=1}^{3} \sum_{c=0}^{N_s - 1} \mathbf{1}_{\text{dev},s,c}\, d_{s,c}\, e^{-\|\mathbf{x}-\mathbf{x}_{s,c}\|^2 / 2\sigma_{s,c}^2}$$
+  - Add a persistent `RGBA16F` raw-density accumulator buffer (`uPass3Accum`) and dispatch **12 full-frame passes** (`~100–150 ms/pass` on Adreno 740, ~10× below TDR, cancellable between every pass!):
+    - **Passes 1–3 (Early Bath — Surface Penetration + Fast Strata):** Developer wets top Blue/Yellow layer first (fast grains reduce) and begins penetrating Green/Magenta.
+    - **Passes 4–8 (Mid Bath — Full Tri-Pack + Medium Strata):** All 3 layers actively developing (Yellow + Magenta + Cyan fast+medium crystals building optical density across the full image; coarse grain refines smoothly).
+    - **Passes 9–12 (Late Bath — Deep Red/Cyan + Slow Fine Strata + Pass 3C Spatial DIR):** Bottom Red/Cyan fine slow grains complete, coupler exhaustion settles, and **Pass 3C Spatial DIR** snaps in final color purity & Mackie-line edge acutance!
+  - **Minimal Physics Showcase Pill:** Compact Samsung-style floating pill at bottom of canvas (e.g. `"Bath 58% · Medium Strata · 144/cell"`), tappable to expand live GPU ms / crystal count / thermal headroom telemetry.
+  - **12 MP Full-Res Export:** Uses hidden internal TDR-safe chunking (zero grid overlay, clean progress bar) producing bit-for-bit identical 3-stratum Nutting/Beer-Lambert physics.
+
+### 1.6 Samsung One UI Visual Identity & Legitimate Icons
+- **Design Language:** Pure-black `#000000` OLED canvas, `#17171A` One UI rounded sheets (`24dp` corners), `#242428` pill chips, Samsung One UI typography weights, rounded `1.75dp` stroke iconography, horizontal tick-mark scrub rulers with subtle `HapticFeedbackType.TextHandleMove` detents.
+- **Icons:** Dedicated `ui-researcher` worker audits legitimate open-source rounded-stroke icon packs closely matching Samsung One UI Camera & Gallery Photo Editor (e.g. `Samsung/oneui-icons` if permissively licensed, Microsoft Fluent System Icons [MIT], Phosphor / Lucide [MIT/ISC]) and imports clean Android `VectorDrawable` XMLs (`ic_agx_*.xml`) with attribution in `THIRD_PARTY_NOTICES.md`.
+- **App Launcher Icon:** **DO NOT TOUCH** — leave blank/default for the user to supply their own custom design later.
+
+---
+
+## 2. Next-Session Swarm Roster & Strict File Ownership
+
+Launch a **5-agent swarm** with zero overlapping file writes:
+
+| Worker Name | Role & Responsibility | Exclusive Owned Paths |
+| :--- | :--- | :--- |
+| **`ui-researcher`** | Research Samsung One UI Camera & Photo Editor proportions, ruler dial ergonomics, and legitimate MIT/Apache rounded-stroke icons closely matching One UI; deliver exact `VectorDrawable` XMLs + `THIRD_PARTY_NOTICES.md`. | `android/app/src/main/res/drawable/ic_agx_*.xml`, `THIRD_PARTY_NOTICES.md` (read-only elsewhere) |
+| **`vulkan-engineer`** | Implement full-frame **Coupled Depth + Kinetics Pass 3B** progressive accumulator (~12 full-frame passes on proxy, hidden chunking on 12 MP export), new `DevelopmentPassEvent` callback API, zero `evalHybrid*` in Pass 3B; verify 8/8 SPIR-V 1.5 shaders + live S23+ Adreno 740 timings. | `film-core/include/agx/film_pipeline.h`, `film-core/shaders/emulsion_montecarlo.comp`, `film-core/pipeline/{film_pipeline.cpp, tile_scheduler.h, tile_scheduler.cpp}`, `tools/film-cli/**` |
+| **`android-camera-data`** | Remove Auto-Develop; implement `OrientationEventListener` auto-rotate EXIF (`Camera2RawController.kt`); replace `AutoDevelopWorker` with `NegativeThumbnailWorker` (true `PASS3_EMULSION_DENSITY` negative + positive cache); bump Room DB v3 with per-negative edit recipe persistence; wire JNI `DevelopmentPassCallback` in `agx_jni.cpp` + `AgxNativeBridge.kt`. | `android/app/src/main/cpp/jni/agx_jni.cpp`, `android/app/src/main/java/com/agxdarkroom/{camera,data,nativebridge,export}/**`, `android/app/src/test/**` |
+| **`android-ui-oneui`** | Full One UI overhaul: Camera-first launch (`MainActivity.kt`), circular Film Roll thumbnail + rotating icons (`CameraViewfinderScreen.kt`), **Film Roll** negative lightbox contact sheet + `NEG`/`POS` toggle + Direct Quick/MC Gallery Save (`FilmRollScreen.kt` replacing `VaultScreen.kt`), Samsung Photo Editor-style **Darkroom** (~72% canvas, single bottom tool bar, custom One UI tick-ruler dial composable, full-frame progressive bath HUD). | `android/app/src/main/java/com/agxdarkroom/MainActivity.kt`, `android/app/src/main/java/com/agxdarkroom/ui/**`, `android/app/src/main/res/values/**` |
+| **`verifier`** | Read-only QA & live S23+ hardware verifier: checks SPIR-V 1.5 (`--target-spv=spv1.5`), UBO/JNI parity, icon licenses, `gradlew assembleDebug testDebugUnitTest`, installs APK via ADB, verifies zero crashes, zero TDR, negative contact sheet accuracy, landscape auto-rotate EXIF, and Samsung Gallery `8b P3` zoom. | Read-only (no source edits; reports bugs by `@name`) |
+
+---
+
+## 3. Execution Order & Split Commit Plan (Next Session)
+
+1. **Phase 1 (Parallel):**
+   - `ui-researcher` delivers One UI icon `VectorDrawable`s + style tokens.
+   - `vulkan-engineer` implements full-frame Coupled Depth + Kinetics Pass 3B + `DevelopmentPassEvent` + verifies on S23+ Adreno 740.
+   - `android-camera-data` implements Camera auto-rotate EXIF, removes Auto-Develop, adds `NegativeThumbnailWorker` + Room v3 edit recipe persistence + JNI callback.
+2. **Commit 1 (`feat(physics): full-frame coupled depth+kinetics Monte Carlo development passes`):** Land `vulkan-engineer` changes after S23+ verification.
+3. **Commit 2 (`feat(camera,roll): auto-rotate EXIF, virtual-only Film Roll negative thumbnails, and Room edit recipes`):** Land `android-camera-data` changes + JUnit tests.
+4. **Phase 2 (`android-ui-oneui`):** Consume `ui-researcher` icons + `android-camera-data` + `vulkan-engineer` progressive callback to deliver the full Samsung One UI Camera, Film Roll, and Darkroom overhaul.
+5. **Commit 3 (`feat(ui): Samsung One UI overhaul for Camera, Film Roll negative lightbox, and Darkroom editor`):** Land `android-ui-oneui` + `ui-researcher` icons after `verifier` signs off on full APK build, JUnit tests, and live S23+ hardware test!
+
+---
+
+## 4. Non-Negotiable Guardrails & Rules
+
+1. **Zero Spaghetti Code:** Extract reusable One UI composables (`OneUiRulerDial.kt`, `OneUiToolTray.kt`, `OneUiPill.kt`) and keep shaders modular (no monolithic 500-line shaders or giant Compose files).
+2. **Zero Regressions on Verified Physics:**
+   - Pass 3B remains **100% pure uncheated 3-stratum Nutting/Beer-Lambert Monte Carlo** — NEVER call `evalHybrid*` inside `emulsion_montecarlo.comp`.
+   - Final accumulated density from full-frame progressive passes MUST match single-shot/tiled Pass 3B within FP16/FP32 tolerance (verify via `film-cli` parity test!).
+   - Keep `glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O` + `maintenance4`.
+   - Keep every Vulkan submit strictly `< 250 ms` on Adreno 740 (zero `VK_ERROR_DEVICE_LOST` TDR).
+3. **Zero Android/JNI Dependencies in `film-core/`.**
+4. **Gallery Zoom Compatibility Preserved:** Default `8b P3 HEIC` (512×512 HEIF `grid`, `HEVCProfileMain`, Display P3 ICC + `nclx`) + optional `10b P3` Archival toggle + `libjpeg-turbo` sRGB JPEG.
+5. **App Icon Untouched:** Leave launcher icon blank/default for the user's custom artwork.
+6. **Git Hygiene:** Keep `*.dng`, `build/`, `cli-out/`, `android/local.properties`, and `.kotlin/` gitignored; split commits cleanly per milestone.

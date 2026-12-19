@@ -3,7 +3,7 @@
 **App Name:** AgX Darkroom  
 **Repository:** `agx-darkroom` (Public, **GPL-3.0**)  
 **Target Hardware:** Samsung Galaxy S23+ (`SM-S916B`, Snapdragon 8 Gen 2 / Adreno 740, Android 16 / SDK 36)  
-**Source of Truth:** [refs/project_proposal_technical_specification.md](refs/project_proposal_technical_specification.md) and [refs/api-probe.md](refs/api-probe.md)
+**Source of Truth:** [refs/project_proposal_technical_specification.md](refs/project_proposal_technical_specification.md), [refs/overhaul_v3_blueprint.md](refs/overhaul_v3_blueprint.md), and [refs/api-probe.md](refs/api-probe.md)
 
 ---
 
@@ -33,12 +33,12 @@
      - Never dispatch a full 12.5 MP Monte Carlo frame in one `vkQueueSubmit`. Chunk Pass 3B into **`128×128` spatial tiles** per submission with fence wait, cancellation check, ROI support, and per-tile `VkQueryPool` GPU timestamps.
      - Always compile shaders with **`glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O`** (plus enable `maintenance4` when supported) so Adreno 740 never hits SPIR-V 1.6 `LocalSizeId` 1/16th-row miscompilation.
    - **Hybrid Parity:** Calibrate Pass 3A (Hybrid) H&D curves via `tools/film-cli` to match Pass 3B's mean tone/color response across all 5 stocks (`Portra 400`, `CineStill 800T`, `Tri-X 400`, `Velvia 50`, `Gold 200`; verified RMSE `0.0081–0.0125` on S23+).
-6. **Darkroom Interactivity & Visualizations:**
-   - Cache Pass 1 full-res Linear ACEScg in VRAM.
-   - Live slider scrubbing runs Passes 2–4 on a **~2 MP screen-sized proxy** (~15–40 ms) using resolution-independent halation/grain units (`mm` / image-fraction). Pinch-to-1:1 zoom computes a crisp full-res viewport ROI tile; Export runs full 12.5 MP.
-   - Wire JNI/Vulkan hooks for:
-     - **Live Progressive MC Tile Visualization** (per-tile completion callback with `tileRect` + `gpuDurationMs` + active-tile overlay).
-     - **Pipeline X-Ray Mode** (inspect intermediate Pass 1–4 buffers: Linear RAW, Halation Map, Emulsion Density, Final Print).
+6. **Darkroom Interactivity, Layer-by-Layer Physics & One UI UX (v3.0 Target):**
+   - Cache Pass 1 full-res Linear ACEScg in VRAM (`ActiveArea` cropped + Darktable `inpaint opposed` clipped-channel highlight recovery).
+   - Live slider scrubbing runs Passes 2–4 on a **~2 MP screen-sized proxy** (~32 ms GPU with Pass 3C spatial DIR) using resolution-independent halation/grain units. Pinch-to-1:1 zoom computes a crisp full-res viewport ROI tile; Export runs full-res (or non-destructive 35mm linear RAW crop).
+   - **Full-Frame Progressive Physical Development (v3.0):** Replace spatial `128×128` tile-slicing animation in Darkroom UI with **~12 full-frame passes** (`~100–150 ms`/pass, TDR-safe) accumulating coupled vertical depth diffusion (Top Blue/Y → Mid Green/M → Bottom Red/C) + Fast/Med/Slow grain kinetics → Pass 3C Spatial DIR acutance (keep hidden internal chunking only for 12 MP full-res export).
+   - **Pipeline X-Ray Mode** (inspect intermediate Pass 1–4 buffers: Linear RAW, Halation Map, Emulsion Density / Physical Negative, Final Print).
+   - **Samsung One UI Native Identity (v3.0):** Launch straight into Camera (no bottom nav bar; circular **Film Roll** thumbnail beside shutter; `OrientationEventListener` auto-rotating icons + EXIF), **Film Roll** lightbox contact sheet showing true inverted negatives (`PASS3_EMULSION_DENSITY`) with 1-tap `NEG`/`POS` toggle + direct Quick (Hybrid) / Full Physics (MC) Gallery Save, and Samsung Photo Editor-style Darkroom (~72% photo canvas, single bottom tool row opening one One UI tick-ruler tray at a time). Leave app launcher icon untouched for user's custom design.
 7. **Pass 4 Dual-Format Export (512×512 Tiled HEIF `grid`, No `MediaFormat` P3 Pitfall):**
    - **Display P3 HEIC (512×512 Tiled HEIF `grid`):** Pass 4 outputs **`P010`** (10-bit YUV 4:2:0) from Vulkan → Android HW `MediaCodec` (`512×512` intra tiles) → custom ISOBMFF `grid` muxer (`ispe` `essential = false`, `dimg`, hidden `hvc1` tiles, explicit Display P3 ICC `colr` `prof` + `colr` `nclx` `primaries=12, transfer=13, matrix=6, full_range=1` + `irot` + `Exif`).
      - **Samsung Gallery Hardware Constraint (Verified on S23+):** Samsung Gallery's tiled zoom engine (`SimbaDecoderHeif` / `Maruchi` / `libhevcd`) only decodes 8-bit `HEVCProfileMain` (rejects 10-bit `Main10` with `0x43dd` while HW `c2.qti.hevc.decoder` decodes 10-bit previews). Therefore Darkroom exposes both **`8b` (default, Bayer-dithered from `P010` → `HEVCProfileMain`, full 1:1 Samsung Gallery pinch-to-zoom in Display P3)** and **`10b` (Archival `HEVCProfileMain10` `P010`, `RGBA_1010102` Display P3 for Lightroom/desktop/Google Photos)**.
@@ -47,7 +47,7 @@
    - Use **Direct Camera2 API** (not CameraX) for deterministic physical lens IDs, `STATISTICS_LENS_SHADING_MAP_MODE_ON`, paired `RAW_SENSOR` + `TotalCaptureResult` → `DngCreator`, and full manual 3A.
    - **Strict RAW-only lens policy:** Dynamically expose only lenses reporting `REQUEST_AVAILABLE_CAPABILITIES_RAW` on-device (3x telephoto excluded).
    - **Live Viewfinder Shader:** Auto-bake a **33³ 3D LUT** directly from Vulkan Pass 3A+4 (~1 ms on stock switch) and run it + a **Sobel focus-peaking pass** in a native 30fps Vulkan/GLES viewfinder shader.
-   - **Capture Modes:** Default **Auto-Develop ON** (async Hybrid develop → 10-bit HEIC to Gallery, one-tap 8-bit sRGB JPEG share/export; background develop **pauses/yields GPU** when entering Darkroom) with toggleable **Virtual Film Roll (OFF)** (DNG + fast thumbnail in Vault only until manual export).
+   - **Capture Workflow (v3.0 — Virtual Film Roll Only):** Remove Auto-Develop completely. Shutter always saves full linear `.dng` privately to **Film Roll** (`context.filesDir/negatives/`) + generates true inverted negative thumbnail (`PASS3_EMULSION_DENSITY`) + cached positive preview; users save to Gallery manually from Film Roll (Quick Hybrid or Full Physics MC) or Darkroom. Auto-rotate EXIF via `OrientationEventListener` for portrait/landscape shots. Default rear `1x` framing is **35mm (`1.52×` non-destructive linear RAW crop)** with `23/28/35/50mm` + pinch zoom.
 
 ---
 

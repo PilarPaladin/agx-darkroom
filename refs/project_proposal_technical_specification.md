@@ -200,9 +200,10 @@ Five distinct emulsions are parameterized within the shared shader architecture 
 
 ---
 
-## 9. Session Checkpoint & Next Steps (Resume Here)
-* **Current State (`main`):** Phases 1A, 1B, and 2 implemented, compiled, unit-tested (13/13 JUnit + 17/17 `dng_test` + native `heic_muxer_test`), and live-verified on Samsung Galaxy S23+ (`SM-S916B`, Android 16 / SDK 36, Adreno 740).
-* **Next Planned Improvements:**
-  1. **Max-Out Monte Carlo Physics Fidelity (Pass 3B):** Push Pass 3B even closer to literal 35mm 14.7B crystal density (higher `crystalsPerCell` / multi-strata emulsion depth, physical 3D optical scatter + inter-layer spectral cross-talk / true stochastic DIR diffusion — zero compromises for speed; Hybrid handles fast daily shots).
-  2. **Camera2 Multi-Lens On-Device Field Test:** Probe & test live `RAW_SENSOR` capture across `1x` + verified RAW secondary lenses in the viewfinder, verifying 33³ LUT preview, Sobel focus peaking, and Room Vault + `WorkManager` Auto-Develop / Auto-Purge end-to-end.
-  3. **Optional Windows Native `film-cli` Build:** Once MSVC Build Tools + LunarG Vulkan SDK are installed on Windows, run native RTX 3050 CLI renders & batch calibration alongside S23+ Adreno 740 benchmarks.
+## 9. Session Checkpoint & v3.0 Overhaul Plan (Resume Here)
+* **Current State (`main` @ `e58cd0f`):**
+  * Phases 1A, 1B, and 2 implemented, verified on Galaxy S23+ (`26/26 dng_test`, `8/8` SPIR-V 1.5 shaders, `20/20` JUnit tests, live Samsung Gallery `8b P3` `37 ms` zoom verified, 0 TDR).
+  * Sensor radiometry (`inpaint opposed` highlight recovery, `ActiveArea`, `AnalogBalance`, `LinearizationTable`, physical `TotalCaptureResult` + analog ISO cap), pure **3-stratum Nutting/Beer-Lambert** Monte Carlo (`108–162` crystals/cell, zero `evalHybrid*`, `RMSE 0.0058–0.0141`, 11–12+ stop latitude), Pass 3C **spatial DIR Mackie-line diffusion**, true subtractive CMY enlarger + CIE D55 Pure Analog, AgX RA-4/2383 print look + optical turbidity, and **35mm default framing (`23/28/35/50mm` + pinch zoom)** are all live on `main`.
+* **Next Session — Execute [overhaul_v3_blueprint.md](overhaul_v3_blueprint.md):**
+  1. Launch the pre-assigned 5-worker swarm (`ui-researcher`, `vulkan-engineer`, `android-camera-data`, `android-ui-oneui`, `verifier`).
+  2. Deliver **full-frame coupled depth + kinetics layer-by-layer Monte Carlo** (replacing spatial tile-slicing animation), **Camera-first launch & Virtual-only Film Roll** (true inverted negative contact sheet + `NEG`/`POS` toggle + direct Quick/MC Gallery Save + `OrientationEventListener` auto-rotate EXIF + Room v3 per-negative edit recipes), and the **Samsung One UI native UI/UX overhaul** (~72% photo canvas, single bottom tool bar, One UI tick-ruler dials, legitimate open-source rounded-stroke icons; app icon left untouched).
