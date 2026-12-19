@@ -369,8 +369,8 @@ fun DarkroomScreen(viewModel: DarkroomViewModel) {
                     val is10b = state.controls.heicBitDepthMode == HeicBitDepthMode.ARCHIVAL_10BIT_P3
                     CompactToggleChip(
                         label = if (is10b) "10b" else "8b",
-                        selected = is10b,
-                        accent = AgxColors.CyanAccent,
+                        selected = true,
+                        accent = if (is10b) AgxColors.CyanAccent else AgxColors.AmberDim,
                         onClick = { viewModel.toggleHeicBitDepthMode() }
                     )
                     CompactToggleChip(

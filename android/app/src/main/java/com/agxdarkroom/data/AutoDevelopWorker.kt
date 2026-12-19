@@ -84,7 +84,7 @@ class AutoDevelopWorker(
             return Result.success()
         }
 
-        // Check foreground yield again before full-res 10-bit P3 HEIC export
+        // Check foreground yield again before full-res Display P3 HEIC export (8b Gallery-zoom default)
         if (app.pipelineManager.isForegroundActive() || bgPipeline.isForegroundActive()) {
             return Result.retry()
         }
@@ -93,7 +93,8 @@ class AutoDevelopWorker(
             context = applicationContext,
             pipeline = bgPipeline,
             request = baseRequest,
-            priority = GpuPriority.BACKGROUND_AUTODEVELOP
+            priority = GpuPriority.BACKGROUND_AUTODEVELOP,
+            bitDepthMode = com.agxdarkroom.export.HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
         )
 
         if (app.pipelineManager.isForegroundActive() || bgPipeline.isForegroundActive()) {

@@ -157,9 +157,9 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
             }
             val hint = if (next == HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3) {
-                "HEIC Export: 8-bit Display P3 (Samsung Gallery full pinch-to-zoom)"
+                "HEIC Export: 8-bit Display P3 (Samsung Gallery full 1:1 pinch-to-zoom)"
             } else {
-                "HEIC Export: 10-bit Display P3 (Archival HEVC Main10)"
+                "HEIC Export: 10-bit Display P3 Archival (Lightroom/Google Photos; Samsung Gallery limits 10b zoom)"
             }
             st.copy(controls = st.controls.copy(heicBitDepthMode = next), statusBanner = hint)
         }
@@ -415,7 +415,11 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 it.copy(
                     isExporting = false,
                     statusBanner = if (outcome.ok) {
-                        "Saved ${mode.shortLabel} HEIC: ${outcome.displayName} (${outcome.byteSize / 1024} KB)"
+                        if (mode == HeicBitDepthMode.ARCHIVAL_10BIT_P3) {
+                            "Saved 10b P3 Archival: ${outcome.displayName} (${outcome.byteSize / 1024} KB) • Use 8b for Samsung Gallery zoom"
+                        } else {
+                            "Saved 8b P3 HEIC (Gallery Zoom): ${outcome.displayName} (${outcome.byteSize / 1024} KB)"
+                        }
                     } else {
                         "HEIC Export failed: ${outcome.error}"
                     }

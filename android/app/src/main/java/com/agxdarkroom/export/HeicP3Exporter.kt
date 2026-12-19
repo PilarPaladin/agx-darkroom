@@ -216,6 +216,11 @@ object HeicP3Exporter {
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 0) // Every tile is an independent IDR frame
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                // Match Vulkan Pass 4 BT.601 full-range matrix (matrix_coefficients = 6) so HEVC SPS VUI
+                // agrees with container 'colr' 'nclx' (primaries=12, transfer=13, matrix=6, full_range=1)
+                // across both Samsung Maruchi/libhevcd (8b) and Qualcomm HW decoder (10b).
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                 // Container-level Display P3 ICC ('colr' 'prof') + 'colr' 'nclx' are written
                 // authoritatively by isobmff_heic_muxer.cpp.
             }
