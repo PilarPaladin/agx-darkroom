@@ -106,44 +106,58 @@
 
 ---
 
-## 2. Next-Session Swarm Roster & Strict File Ownership
+## 2. Next-Session Swarm Roster & Strict File Ownership (Zero Double-Dipping)
 
-Launch a **lean 5-agent swarm** with zero overlapping file writes *(token-efficiency rule: fold portability/perf directly into the owning engineers + `verifier`'s final Perf & Portability Checklist rather than keeping a 6th idle optimization worker on the board; only spawn a short-lived `perf-optimizer` if profiling reveals a real bottleneck)*:
+Launch **5 core workers + 1 short-lived `optics-researcher`** (spawned in Phase 1 and retired immediately after Commit 1 so it consumes zero idle tokens later):
 
-| Worker Name | Role & Responsibility (Commits 1–5) | Exclusive Owned Paths |
+| Worker Name | Lifespan & Exact Scope | Exclusive Owned Paths |
 | :--- | :--- | :--- |
-| **`ui-researcher`** | Research Samsung One UI Camera & Photo Editor proportions, ruler dial ergonomics, and legitimate MIT/Apache rounded-stroke icons closely matching One UI (including Microscope & Lens/Optical Stop icons); deliver clean `VectorDrawable` XMLs + `THIRD_PARTY_NOTICES.md`. | `android/app/src/main/res/drawable/ic_agx_*.xml`, `THIRD_PARTY_NOTICES.md` (read-only elsewhere) |
-| **`vulkan-engineer`** | **Commit 1:** Pass 3B 1:1 literal ~14.7B MC anchored in physical microns (`36,000×24,000 µm` XY, `0–3/4–7/8–11 µm` Z), full-frame coupled depth+kinetics accumulator, adaptive GPU batching (`~80–120 ms/submit`), `DevelopmentPassEvent`, 5-stock Hybrid re-calibration. **Commit 4:** `microscope_sample.comp` (deterministic 60×60 µm 3D crystal SSBO from Pass 2 + Pass 3B hash). **Commit 5:** Offline CIE spectral Snell's-law raytracer (`tools/lens-raytrace/`) + `film-core/optics/` + Pass 1.5A/B/C (`lens_core`, `lens_glare_mip`, `lens_ghosts`) using uncropped `uPass1Out` overscan. | `film-core/include/agx/film_pipeline.h`, `film-core/shaders/{emulsion_montecarlo,microscope_sample,lens_core,lens_glare_mip,lens_ghosts}.comp`, `film-core/stocks/film_stocks.cpp`, `film-core/optics/**`, `film-core/pipeline/{film_pipeline.cpp, tile_scheduler.h, tile_scheduler.cpp}`, `tools/film-cli/**`, `tools/lens-raytrace/**` |
-| **`android-camera-data`** | **Commit 2:** Remove Auto-Develop; `OrientationEventListener` auto-rotate EXIF; dynamic 35mm-equiv focal math + `Build.MANUFACTURER`/`Build.MODEL` EXIF fallback; `NegativeThumbnailWorker` (true `PASS3_EMULSION_DENSITY` negative + positive cache); Room DB v3 recipe persistence (including `lensProfileId` + `opticalStopF` columns upfront to avoid a v4 migration); JNI `DevelopmentPassCallback`. **Commits 4–5:** JNI bindings for `sampleMicroscopeSlab(...)` and Pass 1.5 lens/stop uniforms in `agx_jni.cpp` + `AgxNativeBridge.kt` + JUnit tests. | `android/app/src/main/cpp/jni/agx_jni.cpp`, `android/app/src/main/java/com/agxdarkroom/{camera,data,nativebridge,export}/**`, `android/app/src/test/**` |
-| **`android-ui-oneui`** | **Commit 3:** One UI Camera-first launch, Film Roll negative lightbox (`NEG`/`POS` + Direct Quick/MC Save), Samsung Photo Editor-style Darkroom (~72% canvas, custom One UI tick-ruler dial, full-frame bath pill). **Commit 4:** 60–120 fps interactive 3D Grain Microscope (`GrainMicroscopeScreen.kt` + GLES3 instanced slab: `3D/Top/Side/Orbit`, `Crystals`/`Dye clouds`, `All/R/G/B`, `Show negative`, `Unexposed`, `10 µm` bar, `Full frame` minimap). **Commit 5:** Darkroom `Optics` Lens selector + honest `Optical Stop` dial. | `android/app/src/main/java/com/agxdarkroom/MainActivity.kt`, `android/app/src/main/java/com/agxdarkroom/ui/**`, `android/app/src/main/res/values/**` |
-| **`verifier`** | Read-only QA & live S23+ hardware verifier across Commits 1–5: checks SPIR-V 1.5 (`--target-spv=spv1.5`), UBO/JNI parity, icon licenses, `gradlew assembleDebug testDebugUnitTest`, installs APK via ADB, verifies zero crashes/TDR, negative contact sheet accuracy, landscape auto-rotate EXIF, Samsung Gallery `8b P3` zoom, 60–120 fps Microscope slab, and Pass 1.5 GPU timings (`~3–4.5 ms` proxy, zero border smear). | Read-only (no source edits; reports bugs by `@name`) |
+| **`optics-researcher`** | **Phase 1 only (retire after Commit 1):** Fetch and verify the **exact published online optical patents** (patent ID, surface radii $R$, thicknesses/airspaces $d$, glass $n_d$/$V_d$, stop location, iris blades, coatings) for all 4 lenses; write & numerically verify the offline **CIE 1931 spectral (`400–680 nm`) Snell's-law Python raytracer** + generate verified C++ lookup tables. **ZERO guessing from memory.** | `tools/lens-raytrace/**`, `film-core/optics/lens_profiles.h`, `film-core/optics/lens_profiles.cpp` |
+| **`ui-researcher`** | **Phase 1 only (retire after icons delivered):** Research Samsung One UI Camera & Photo Editor proportions, ruler dial ergonomics, and legitimate MIT/Apache/CC0 rounded-stroke icons (including Microscope & Lens/Optical Stop icons); deliver clean `VectorDrawable` XMLs + `THIRD_PARTY_NOTICES.md`. | `android/app/src/main/res/drawable/ic_agx_*.xml`, `THIRD_PARTY_NOTICES.md` |
+| **`vulkan-engineer`** | **ONE cohesive pass over `film-core/` (Commit 2):** (a) Pass 1.5A/B/C (`lens_core`, `lens_glare_mip`, `lens_ghosts` from uncropped `uPass1Out` overscan + CIE XYZ/LMS dispersion consuming `optics-researcher`'s verified tables), (b) Pass 3B 1:1 literal ~14.7B MC anchored in physical microns (`36,000×24,000 µm` XY, `0–3/4–7/8–11 µm` Z), full-frame coupled depth+kinetics accumulator, adaptive GPU batching (`~80–120 ms/submit`), `DevelopmentPassEvent`, 5-stock Hybrid re-calibration, and (c) `microscope_sample.comp` (deterministic `60×60 µm` 3D crystal SSBO sharing exact Pass 3B hash). | `film-core/include/agx/film_pipeline.h`, `film-core/shaders/{emulsion_montecarlo,microscope_sample,lens_core,lens_glare_mip,lens_ghosts}.comp`, `film-core/stocks/film_stocks.cpp`, `film-core/pipeline/{film_pipeline.cpp, tile_scheduler.h, tile_scheduler.cpp}`, `tools/film-cli/**` |
+| **`android-camera-data`** | **ONE cohesive pass over Camera2 + Room + JNI (Commit 3):** Remove Auto-Develop; `OrientationEventListener` auto-rotate EXIF; dynamic 35mm-equiv focal math + `Build.MANUFACTURER`/`MODEL` fallback; `NegativeThumbnailWorker` (`PASS3_EMULSION_DENSITY` negative + positive cache); Room v3 recipe persistence (including `lensProfileId` + `opticalStopF` upfront); COMPLETE v3 JNI bridge (`DevelopmentPassCallback` + `sampleMicroscopeSlab(...)` + Pass 1.5 lens/stop uniforms) + JUnit tests. | `android/app/src/main/cpp/jni/agx_jni.cpp`, `android/app/src/main/java/com/agxdarkroom/{camera,data,nativebridge,export}/**`, `android/app/src/test/**` |
+| **`android-ui-oneui`** | **ONE clean UI pass (Commit 4) + standalone 3D Microscope file (Commit 5):** Consumes finished `film-core/` + JNI + Room v3 + icons ONCE — builds Camera-first One UI, Film Roll negative lightbox (`NEG`/`POS` + Direct Quick/MC Save), Darkroom editor (~72% canvas, tick-ruler dial, `Optics` lens/stop selector, `Microscope` button, full-frame bath pill), then standalone 60–120 fps `GrainMicroscopeScreen.kt` + GLES3 3D slab renderer. | `android/app/src/main/java/com/agxdarkroom/MainActivity.kt`, `android/app/src/main/java/com/agxdarkroom/ui/**`, `android/app/src/main/res/values/**` |
+| **`verifier`** | **Read-only Math, Physics & Hardware Auditor across Commits 1–5:** Audits patent raytracer math, SPIR-V 1.5, UBO/JNI byte parity, pixel parity (`RMSE < 0.002`), icon licenses, JUnit tests, live S23+ GPU timings (`~3–4.5 ms` Pass 1.5, 60–120 fps Microscope, 0 TDR), negative lightbox, landscape EXIF, and Samsung Gallery `8b P3` zoom. | Read-only (no source edits; blocks merge and pings `@name` on any failure) |
 
 ---
 
-## 3. Execution Order & Split Commit Plan (Next Session)
+## 3. Zero-Double-Dip Execution Order & Split Commit Plan
 
-1. **Phase 1 (Parallel):**
-   - `ui-researcher` delivers One UI icon `VectorDrawable`s + style tokens.
-   - `vulkan-engineer` implements full-frame Coupled Depth + Kinetics Pass 3B + `DevelopmentPassEvent` + verifies on S23+ Adreno 740.
-   - `android-camera-data` implements Camera auto-rotate EXIF, removes Auto-Develop, adds `NegativeThumbnailWorker` + Room v3 edit recipe persistence + JNI callback.
-2. **Commit 1 (`feat(physics): full-frame coupled depth+kinetics Monte Carlo development passes`):** Land `vulkan-engineer` changes after S23+ verification.
-3. **Commit 2 (`feat(camera,roll): auto-rotate EXIF, virtual-only Film Roll negative thumbnails, and Room edit recipes`):** Land `android-camera-data` changes + JUnit tests.
-4. **Phase 2 (`android-ui-oneui`):** Consume `ui-researcher` icons + `android-camera-data` + `vulkan-engineer` progressive callback to deliver the full Samsung One UI Camera, Film Roll, and Darkroom overhaul.
-5. **Commit 3 (`feat(ui): Samsung One UI overhaul for Camera, Film Roll negative lightbox, and Darkroom editor`):** Land `android-ui-oneui` + `ui-researcher` icons after `verifier` signs off on full APK build, JUnit tests, and live S23+ hardware test!
-6. **Commit 4 (`feat(microscope): interactive 3D Grain & Dye-Cloud Microscope from deterministic Pass 3B crystal hash`):** Add the real-time 60–120 fps 3D Emulsion Microscope compute sampler (`film-core/`) + interactive 3D slab viewer & One UI controls (`android/`), launched directly from the Darkroom `Microscope` button and verified on S23+.
-7. **Commit 5 (`feat(optics): optional Pass 1.5A/B/C patent-traced vintage lens simulation with free overscan, Dual-Kawase glow/glare, and two-bounce ghosts`):** Add offline spectral Snell's-law raytracer (`tools/lens-raytrace/`), `film-core/optics/` + `lens_core.comp` / `lens_glare_mip.comp` / `lens_ghosts.comp` (with CIE XYZ/LMS dispersion and uncropped sensor overscan), Darkroom `Optics` lens selector + `Optical Stop` dial, and S23+ GPU timing verification (`~3–4.5 ms` proxy).
+Backend math & engine land **first** (each core file touched ONCE); UI builds **once** on top of the verified final API:
+
+1. **Phase 1 (Parallel Start):**
+   - `optics-researcher` fetches verified online patents & builds `tools/lens-raytrace/` + `film-core/optics/lens_profiles.{h,cpp}`.
+   - `ui-researcher` builds One UI + Microscope + Lens `VectorDrawable` icons & `THIRD_PARTY_NOTICES.md`.
+   - `vulkan-engineer` begins Pass 3B (1:1 14.7B MC + progressive bath + adaptive batching) + `microscope_sample.comp` in parallel, then immediately wires Pass 1.5A/B/C as soon as `optics-researcher` passes verification.
+2. **Commit 1 (`feat(optics-data): verified online patent prescriptions and offline CIE spectral Snell's-law raytracer`):**
+   - Land `optics-researcher` output after `verifier` signs off on paraxial focal length, aperture, and neutral CIE AP1 white-balance checks. Retire `optics-researcher`.
+3. **Commit 2 (`feat(core): Pass 1.5A/B/C patent lens optics, 1:1 14.7B progressive Monte Carlo, and 3D Microscope sampler`):**
+   - Land ALL `film-core/` engine changes in ONE clean pass after `verifier` validates 12/12 SPIR-V 1.5 shaders, `film-cli` parity, Pass 1.5 `~3–4.5 ms` GPU time, and 0 TDR on S23+.
+4. **Commit 3 (`feat(camera,roll,jni): auto-rotate EXIF, dynamic focal math, virtual Film Roll negatives, Room v3 recipes, and full v3 JNI bridge`):**
+   - Land ALL `android-camera-data` changes ONCE (zero double-touching `agx_jni.cpp` or Room) after `verifier` validates JNI/UBO parity & JUnit tests.
+5. **Commit 4 (`feat(ui): Samsung One UI overhaul for Camera, Film Roll negative lightbox, and Darkroom editor`):**
+   - Land `android-ui-oneui` + `ui-researcher` icons (already wired to finished Optics, Progressive Bath, and Room v3) after `verifier` signs off on `assembleDebug`, JUnit, and live S23+ verification. Retire `ui-researcher`.
+6. **Commit 5 (`feat(microscope): interactive 60-120fps 3D Grain & Dye-Cloud Microscope slab viewer`):**
+   - Land brand-new standalone `GrainMicroscopeScreen.kt` + GLES3 instanced slab renderer (zero edits to already-landed engine/JNI files!) and verify 60–120 fps on S23+.
 
 ---
 
-## 4. Non-Negotiable Guardrails & Rules
+## 4. Non-Negotiable Guardrails & Anti-Guessing Math Verification Matrix
 
-1. **Zero Spaghetti Code:** Extract reusable One UI composables (`OneUiRulerDial.kt`, `OneUiToolTray.kt`, `OneUiPill.kt`) and keep shaders modular (no monolithic 500-line shaders or giant Compose files).
-2. **Zero Regressions on Verified Physics:**
-   - Pass 3B remains **100% pure uncheated 3-stratum Nutting/Beer-Lambert Monte Carlo** — NEVER call `evalHybrid*` inside `emulsion_montecarlo.comp`.
-   - Final accumulated density from full-frame progressive passes MUST match single-shot/tiled Pass 3B within FP16/FP32 tolerance (verify via `film-cli` parity test!).
-   - Keep `glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O` + `maintenance4`.
-   - Keep every Vulkan submit strictly `< 250 ms` on Adreno 740 (zero `VK_ERROR_DEVICE_LOST` TDR).
+1. **Zero Guessing Policy (Every Worker):** If a physical constant, optical patent prescription, shader unit (`µm` vs `px`, `ln` vs `log10`), Camera2 sensor formula, or icon license cannot be verified from a real primary source or tool run, **STOP and report to Coordinator — NEVER fabricate or approximate numbers from memory.**
+2. **Per-Agent Math / Guessing Risk & Mandatory `verifier` Gate:**
+   - **`optics-researcher` (Highest Risk: hallucinated patent radii/$n_d$/$V_d$ or bad ray-trace focal length):**
+     - *Rule:* Cite exact online patent number & glass table for all 4 lenses; never invent numbers.
+     - *`verifier` Gate:* Run raytracer self-tests — paraxial $f_{\text{eff}} = 35\text{ mm} \pm 2\text{ mm}$, entrance pupil matches patent $f/\#$, distortion & $\cos^4\theta$ falloff are monotonic, and CIE spectral weights sum to `(1.0, 1.0, 1.0)` in AP1 (zero neutral-gray color cast).
+   - **`vulkan-engineer` (Risk: progressive accumulator drift, column-major `mat3` transpose bugs, AP1 blue fringing, double-blur, or Hybrid shortcuts in Pass 3B):**
+     - *Rule:* Zero `evalHybrid*` in Pass 3B; keep Pass 1.5 center core sharp; evaluate spectral LCA in CIE XYZ/LMS (never raw AP1); keep `--target-env=vulkan1.3 --target-spv=spv1.5 -O` + `maintenance4` + `< 250 ms` submits.
+     - *`verifier` Gate:* (a) Progressive bath vs. single-shot Pass 3B `RMSE < 0.002`; (b) `Lens: Off` bit-exact bypass + zero flat-gray DC shift + zero edge smear on 35mm overscan + `~3–4.5 ms` proxy GPU time; (c) Microscope crystal count & exposed ratio matches Pass 3B density at `(u, v)`; (d) 12/12 SPIR-V 1.5 & 0 TDR on S23+.
+   - **`android-camera-data` (Risk: EXIF rotation sign bug on portrait/landscape/front lens, wrong 35mm-equiv diagonal formula, or C++/JNI struct padding mismatch):**
+     - *Rule:* Never guess EXIF angles or struct offsets; prove via deterministic JUnit tests covering `0°/90°/180°/270°` + front mirror + S23+/S23 Ultra/S25 sensor specs.
+     - *`verifier` Gate:* Audit `PipelineParams` ↔ UBO ↔ JNI ↔ Kotlin field layout, run full JUnit suite, and verify a real landscape photo on S23+ opens upright in Film Roll, Darkroom, and Samsung Gallery.
+   - **`ui-researcher` & `android-ui-oneui` (Risk: unverified icon license, monolithic Compose spaghetti, or misleading bokeh UI):**
+     - *Rule:* Verified MIT/Apache-2.0/CC0 icons only (logged in `THIRD_PARTY_NOTICES.md`); extract modular One UI composables (`OneUiRulerDial.kt`, `OneUiToolTray.kt`, `OneUiPill.kt`); label aperture dial **`Optical Stop`** (explicitly *"no fake bokeh"*); **leave app launcher icon untouched**.
+     - *`verifier` Gate:* License audit + live S23+ UX check (no crashes, true inverted negative Film Roll, Samsung Gallery `8b P3` zoom, 60–120 fps Microscope).
 3. **Zero Android/JNI Dependencies in `film-core/`.**
 4. **Gallery Zoom Compatibility Preserved:** Default `8b P3 HEIC` (512×512 HEIF `grid`, `HEVCProfileMain`, Display P3 ICC + `nclx`) + optional `10b P3` Archival toggle + `libjpeg-turbo` sRGB JPEG.
-5. **App Icon Untouched:** Leave launcher icon blank/default for the user's custom artwork.
-6. **Git Hygiene:** Keep `*.dng`, `build/`, `cli-out/`, `android/local.properties`, and `.kotlin/` gitignored; split commits cleanly per milestone.
+5. **Git Hygiene:** Keep `*.dng`, `build/`, `cli-out/`, `android/local.properties`, and `.kotlin/` gitignored; split commits cleanly per milestone.
