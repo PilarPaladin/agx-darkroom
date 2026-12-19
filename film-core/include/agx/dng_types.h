@@ -90,6 +90,7 @@ struct DngMetadata {
     float fNumber = 0.f;
     float focalLengthMm = 0.f;
     float baselineExposure = 0.f; // DNG tag 50730 (0xC62A) BaselineExposure in EV
+    std::array<float, 3> analogBalance{1.f, 1.f, 1.f}; // DNG tag 50727 (0xC627)
 };
 
 struct RawImage {

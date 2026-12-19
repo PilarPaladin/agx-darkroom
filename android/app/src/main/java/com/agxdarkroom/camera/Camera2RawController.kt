@@ -332,9 +332,18 @@ class Camera2RawController(
         )
 
         val lens = activeLens
+        // Ensure zero hidden post-RAW digital boost and fresh per-shot dynamic black level
+        try {
+            builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100)
+        } catch (_: Throwable) {
+        }
+        builder.set(CaptureRequest.BLACK_LEVEL_LOCK, false)
+
         if (cfg.manualExposureEnabled) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-            val clampedIso = cfg.analogIso.coerceIn(lens?.isoMin ?: 50, lens?.isoMax ?: 3200)
+            // Cap manual sensitivity to true analog gain ceiling (SENSOR_MAX_ANALOG_SENSITIVITY)
+            val analogCeiling = (lens?.maxAnalogIso ?: lens?.isoMax ?: 3200).coerceAtLeast(lens?.isoMin ?: 50)
+            val clampedIso = cfg.analogIso.coerceIn(lens?.isoMin ?: 50, analogCeiling)
             val clampedExp = cfg.shutterTimeNs.coerceIn(
                 lens?.exposureNsMin ?: 100_000L,
                 lens?.exposureNsMax ?: 1_000_000_000L
@@ -383,7 +392,14 @@ class Camera2RawController(
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             val dngFile = File(negativesDir, "AGX_${stamp}.dng")
 
-            DngCreator(chars, result).use { creator ->
+            val physId = activeLens?.physicalCameraId
+            val captureResultForDng: TotalCaptureResult = if (physId != null) {
+                result.physicalCameraTotalResults[physId] ?: result
+            } else {
+                result
+            }
+
+            DngCreator(chars, captureResultForDng).use { creator ->
                 val orientation = when (activeLens?.sensorOrientation ?: 90) {
                     90 -> android.media.ExifInterface.ORIENTATION_ROTATE_90
                     180 -> android.media.ExifInterface.ORIENTATION_ROTATE_180

@@ -1,14 +1,15 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
-// Pass 1: Sensor Calibration, PRE-Demosaic OpcodeList2 GainMap, Malvar-He-Cutler Bayer Demosaic,
-// and Camera Native -> Linear ACEScg (AP1) transform.
+// Pass 1: Sensor Radiometry, ActiveArea Crop, PRE-Demosaic OpcodeList2 GainMap,
+// Signed Malvar-He-Cutler Bayer Demosaic, Clipped-Channel Highlight Reconstruction,
+// and Camera Native -> Linear ACEScg (AP1) with soft luminance-preserving gamut compression.
 // Supports both 1-channel Bayer CFA U16 and 3-channel LinearRaw RGB16 (Samsung DNG 1.7 JXL).
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 struct GainMapDesc {
-    uvec4 bounds;      // top, left, bottom, right
+    uvec4 bounds;      // top, left, bottom, right (relative to ActiveArea per DNG spec)
     uvec4 layoutInfo;  // plane, planes, rowPitch, colPitch
     uvec4 gridInfo;    // mapPointsV, mapPointsH, mapPlanes, dataOffset (in floats)
     vec4  spacing;     // mapSpacingV, mapSpacingH, mapOriginV, mapOriginH
@@ -29,8 +30,10 @@ layout(std430, set = 0, binding = 2) readonly buffer GainMapDataBuffer {
 layout(rgba16f, set = 0, binding = 3) writeonly uniform image2D uPass1Out;
 
 layout(std140, set = 0, binding = 4) uniform Pass1ParamsUBO {
-    uvec4 dims;            // [0] rawWidth, [1] rawHeight, [2] isLinearRaw (0=CFA, 1=LinearRaw), [3] cfaPattern (0=RGGB,1=GRBG,2=GBRG,3=BGGR)
-    uvec4 metaInfo;        // [0] gainMapCount, [1] orientation (1,3,6,8), [2] outWidth, [3] outHeight
+    uvec4 dims;            // [0] rawWidth, [1] rawHeight, [2] isLinearRaw (0=CFA, 1=LinearRaw), [3] cfaPattern
+    uvec4 metaInfo;        // [0] gainMapCount, [1] orientation (1,3,6,8), [2] outWidth (activeW), [3] outHeight (activeH)
+    uvec4 activeOrigin;    // [0] activeLeft, [1] activeTop, [2] activeRight, [3] activeBottom
+    vec4  asShotNeutral;   // [0..2] camera AsShotNeutral (normalized), [3] clipThreshold (~0.992)
     vec4  blackLevel;      // [0..3] per-CFA phase or R,G,B,G
     vec4  whiteLevel;      // [0..3] per-CFA phase or R,G,B,G
     vec4  tempWbGains;     // [0..2] temporary WB gains applied pre-demosaic and undone post-demosaic
@@ -44,15 +47,11 @@ uint readRawU16(uint index) {
     return ((index & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
 }
 
-// Returns Bayer color channel at sensor coordinate (x, y): 0=R, 1=G, 2=B
-uint bayerChannel(int x, int y, uint pattern) {
-    uint px = uint(x & 1);
-    uint py = uint(y & 1);
+// Returns Bayer color channel at sensor coordinate (sx, sy): 0=R, 1=G, 2=B
+uint bayerChannel(int sx, int sy, uint pattern) {
+    uint px = uint(sx & 1);
+    uint py = uint(sy & 1);
     uint idx = (py << 1u) | px;
-    // RGGB: 0->R, 1->G, 2->G, 3->B
-    // GRBG: 0->G, 1->R, 2->B, 3->G
-    // GBRG: 0->G, 1->B, 2->R, 3->G
-    // BGGR: 0->B, 1->G, 2->G, 3->R
     if (pattern == 0u) return (idx == 0u) ? 0u : ((idx == 3u) ? 2u : 1u);
     if (pattern == 1u) return (idx == 1u) ? 0u : ((idx == 2u) ? 2u : 1u);
     if (pattern == 2u) return (idx == 2u) ? 0u : ((idx == 1u) ? 2u : 1u);
@@ -60,11 +59,11 @@ uint bayerChannel(int x, int y, uint pattern) {
 }
 
 // Returns black/white index [0..3] matching CFA 2x2 quad position
-uint cfaQuadIndex(int x, int y) {
-    return uint(((y & 1) << 1) | (x & 1));
+uint cfaQuadIndex(int sx, int sy) {
+    return uint(((sy & 1) << 1) | (sx & 1));
 }
 
-// Evaluates all matching DNG OpcodeList2 GainMaps at raw sensor pixel (row, col, planeIdx)
+// Evaluates all matching DNG OpcodeList2 GainMaps in ActiveArea coordinates (row, col, planeIdx)
 float evaluateGainMaps(int row, int col, uint planeIdx) {
     uint count = uParams.metaInfo.x;
     if (count == 0u) {
@@ -141,110 +140,196 @@ float evaluateGainMaps(int row, int col, uint planeIdx) {
     return totalGain;
 }
 
-// Reads normalized, PRE-demosaic GainMap-corrected, temp-WB-scaled Bayer sample
-float sampleBayerCalibrated(int x, int y) {
-    int cx = clamp(x, 0, int(uParams.dims.x) - 1);
-    int cy = clamp(y, 0, int(uParams.dims.y) - 1);
-    uint rawVal = readRawU16(uint(cy) * uParams.dims.x + uint(cx));
+// Signed normalized raw sample at ActiveArea coordinate (ax, ay) BEFORE GainMap & WB
+float sampleBayerRawUnscaled(int ax, int ay, out int outSx, out int outSy) {
+    int actW = int(uParams.metaInfo.z);
+    int actH = int(uParams.metaInfo.w);
+    int cax = clamp(ax, 0, actW - 1);
+    int cay = clamp(ay, 0, actH - 1);
+    outSx = clamp(cax + int(uParams.activeOrigin.x), 0, int(uParams.dims.x) - 1);
+    outSy = clamp(cay + int(uParams.activeOrigin.y), 0, int(uParams.dims.y) - 1);
 
-    uint qIdx = cfaQuadIndex(cx, cy);
+    uint rawVal = readRawU16(uint(outSy) * uParams.dims.x + uint(outSx));
+    uint qIdx = cfaQuadIndex(outSx, outSy);
     float blk = uParams.blackLevel[qIdx];
     float wht = max(uParams.whiteLevel[qIdx], blk + 1.0);
-    float norm = max((float(rawVal) - blk) / (wht - blk), 0.0);
+    // Keep signed read noise unbiased through 5x5 demosaic (zero shadow floor rectification!)
+    return (float(rawVal) - blk) / (wht - blk);
+}
 
-    // Mandatory DNG invariant: OpcodeList2 GainMap applied PRE-demosaic!
-    norm *= evaluateGainMaps(cy, cx, 0u);
+// Reads signed, PRE-demosaic GainMap-corrected, temp-WB-scaled Bayer sample
+float sampleBayerCalibrated(int ax, int ay) {
+    int sx, sy;
+    float norm = sampleBayerRawUnscaled(ax, ay, sx, sy);
 
-    // Apply temporary WB gains prior to interpolation to minimize zipper/color fringing
-    uint ch = bayerChannel(cx, cy, uParams.dims.w);
+    // Mandatory DNG invariant: OpcodeList2 GainMap applied PRE-demosaic in ActiveArea coords!
+    int cax = clamp(ax, 0, int(uParams.metaInfo.z) - 1);
+    int cay = clamp(ay, 0, int(uParams.metaInfo.w) - 1);
+    norm *= evaluateGainMaps(cay, cax, 0u);
+
+    uint ch = bayerChannel(sx, sy, uParams.dims.w);
     return norm * uParams.tempWbGains[ch];
 }
 
-// Malvar-He-Cutler 5x5 high-quality linear Bayer demosaicing
-vec3 demosaicMalvarHeCutler(int x, int y) {
+// Estimates local pre-GainMap/pre-WB peak raw level per R/G/B channel across 3x3 Bayer neighborhood
+vec3 estimateBayerLocalClipLevel(int ax, int ay) {
+    vec3 maxRaw = vec3(0.0);
     uint pat = uParams.dims.w;
-    uint centerCh = bayerChannel(x, y, pat);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            int sx, sy;
+            float v = sampleBayerRawUnscaled(ax + dx, ay + dy, sx, sy);
+            uint ch = bayerChannel(sx, sy, pat);
+            maxRaw[ch] = max(maxRaw[ch], v);
+        }
+    }
+    return maxRaw;
+}
 
-    float c00 = sampleBayerCalibrated(x, y);
+// Malvar-He-Cutler 5x5 high-quality linear Bayer demosaicing (signed, unbiased shadow noise)
+vec3 demosaicMalvarHeCutler(int ax, int ay) {
+    uint pat = uParams.dims.w;
+    int sx = ax + int(uParams.activeOrigin.x);
+    int sy = ay + int(uParams.activeOrigin.y);
+    uint centerCh = bayerChannel(sx, sy, pat);
 
-    float n1 = sampleBayerCalibrated(x, y - 1);
-    float s1 = sampleBayerCalibrated(x, y + 1);
-    float w1 = sampleBayerCalibrated(x - 1, y);
-    float e1 = sampleBayerCalibrated(x + 1, y);
+    float c00 = sampleBayerCalibrated(ax, ay);
 
-    float n2 = sampleBayerCalibrated(x, y - 2);
-    float s2 = sampleBayerCalibrated(x, y + 2);
-    float w2 = sampleBayerCalibrated(x - 2, y);
-    float e2 = sampleBayerCalibrated(x + 2, y);
+    float n1 = sampleBayerCalibrated(ax, ay - 1);
+    float s1 = sampleBayerCalibrated(ax, ay + 1);
+    float w1 = sampleBayerCalibrated(ax - 1, ay);
+    float e1 = sampleBayerCalibrated(ax + 1, ay);
 
-    float nw = sampleBayerCalibrated(x - 1, y - 1);
-    float ne = sampleBayerCalibrated(x + 1, y - 1);
-    float sw = sampleBayerCalibrated(x - 1, y + 1);
-    float se = sampleBayerCalibrated(x + 1, y + 1);
+    float n2 = sampleBayerCalibrated(ax, ay - 2);
+    float s2 = sampleBayerCalibrated(ax, ay + 2);
+    float w2 = sampleBayerCalibrated(ax - 2, ay);
+    float e2 = sampleBayerCalibrated(ax + 2, ay);
+
+    float nw = sampleBayerCalibrated(ax - 1, ay - 1);
+    float ne = sampleBayerCalibrated(ax + 1, ay - 1);
+    float sw = sampleBayerCalibrated(ax - 1, ay + 1);
+    float se = sampleBayerCalibrated(ax + 1, ay + 1);
 
     vec3 rgb;
     if (centerCh == 0u || centerCh == 2u) {
-        // Center is R or B
         float g = (4.0 * c00 + 2.0 * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125;
         float opp = (6.0 * c00 + 2.0 * (nw + ne + sw + se) - 1.5 * (n2 + s2 + w2 + e2)) * 0.125;
-        if (centerCh == 0u) {
-            rgb = vec3(c00, g, opp);
-        } else {
-            rgb = vec3(opp, g, c00);
-        }
+        rgb = (centerCh == 0u) ? vec3(c00, g, opp) : vec3(opp, g, c00);
     } else {
-        // Center is G; check whether horizontal neighbors are R or B
-        uint horizCh = bayerChannel(x + 1, y, pat);
+        uint horizCh = bayerChannel(sx + 1, sy, pat);
         float hVal = (5.0 * c00 + 4.0 * (w1 + e1) - (nw + ne + sw + se + w2 + e2) + 0.5 * (n2 + s2)) * 0.125;
         float vVal = (5.0 * c00 + 4.0 * (n1 + s1) - (nw + ne + sw + se + n2 + s2) + 0.5 * (w2 + e2)) * 0.125;
-        if (horizCh == 0u) {
-            rgb = vec3(hVal, c00, vVal);
-        } else {
-            rgb = vec3(vVal, c00, hVal);
-        }
+        rgb = (horizCh == 0u) ? vec3(hVal, c00, vVal) : vec3(vVal, c00, hVal);
     }
 
-    // Undo temporary WB gains cleanly before Camera -> ACEScg color matrix
+    // Undo temporary WB gains cleanly before highlight reconstruction & Camera -> ACEScg
     vec3 invTempWb = 1.0 / max(uParams.tempWbGains.rgb, vec3(1e-4));
-    return max(rgb, vec3(0.0)) * invTempWb;
+    return rgb * invTempWb;
 }
 
-// Maps output upright coordinates -> raw sensor coordinates based on TIFF Orientation
-ivec2 mapOrientationToRaw(ivec2 outCoord) {
+// Clipped-channel highlight reconstruction (Darktable opposed-channel inspired):
+// Eliminates magenta/pink clipped highlights when R/B WB gains exceed G and recovers
+// up to +0.77 EV of highlight headroom from unclipped channels.
+vec3 reconstructClippedHighlights(vec3 camRgb, vec3 rawUnscaled, vec3 neutral) {
+    float clipThresh = max(uParams.asShotNeutral.w, 0.90);
+    vec3 clipW = smoothstep(vec3(clipThresh - 0.035), vec3(clipThresh), rawUnscaled);
+    float maxClipW = max(clipW.r, max(clipW.g, clipW.b));
+    if (maxClipW <= 1e-4) {
+        return camRgb;
+    }
+
+    vec3 safeNeutral = max(neutral, vec3(1e-4));
+    // Transform into white-balanced camera space where neutral white is (v, v, v)
+    vec3 wb = camRgb / safeNeutral;
+    vec3 wbPos = max(wb, vec3(0.0));
+    vec3 cbrtWb = pow(wbPos, vec3(1.0 / 3.0));
+
+    // Cube-root opposed reference for each channel from its two sibling channels
+    vec3 opposedRef = vec3(
+        pow(0.5 * (cbrtWb.g + cbrtWb.b), 3.0),
+        pow(0.5 * (cbrtWb.r + cbrtWb.b), 3.0),
+        pow(0.5 * (cbrtWb.r + cbrtWb.g), 3.0)
+    );
+
+    float sumClip = clipW.r + clipW.g + clipW.b;
+    vec3 wbRec = wb;
+
+    // 1 or 2 channels clipped: lift clipped channels smoothly toward unclipped opposed headroom
+    // (e.g., Green clipped at 1.0 while R/B remain valid up to ~1.7x -> reconstructs smooth white/highlight)
+    vec3 singleRec = max(wbPos, opposedRef);
+
+    // 2 channels clipped: lift clipped pair toward the remaining unclipped peak without chroma shift
+    float unclippedSum = (1.0 - clipW.r) * wbPos.r + (1.0 - clipW.g) * wbPos.g + (1.0 - clipW.b) * wbPos.b;
+    float unclippedDen = max((1.0 - clipW.r) + (1.0 - clipW.g) + (1.0 - clipW.b), 1e-4);
+    float unclippedAvg = unclippedSum / unclippedDen;
+    vec3 dualRec = max(wbPos, vec3(unclippedAvg));
+
+    vec3 partialTarget = mix(singleRec, dualRec, smoothstep(1.15, 1.85, sumClip));
+    wbRec = mix(wb, partialTarget, clipW);
+
+    // All 3 channels clipped: smoothly desaturate to neutral sensor white (zero magenta!)
+    float peakWb = max(wbRec.r, max(wbRec.g, wbRec.b));
+    float allClipBlend = smoothstep(2.10, 2.90, sumClip);
+    wbRec = mix(wbRec, vec3(peakWb), allClipBlend);
+
+    return wbRec * safeNeutral;
+}
+
+// Luminance-preserving soft AP1 gamut compression for extreme monochromatic LEDs/neons
+// that transform slightly negative in ACEScg, without hard channel clipping.
+vec3 softCompressAcescgNegative(vec3 acescg) {
+    float lum = dot(acescg, vec3(0.2722287, 0.6740818, 0.0536895));
+    float minC = min(acescg.r, min(acescg.g, acescg.b));
+    if (minC < 0.0) {
+        if (lum > 1e-5) {
+            float t = lum / (lum - minC);
+            float k = mix(t, t * 0.97, clamp(-minC / (lum + 0.05), 0.0, 1.0));
+            acescg = mix(vec3(lum), acescg, clamp(k, 0.0, 1.0));
+        } else {
+            acescg = max(acescg, vec3(0.0));
+        }
+    }
+    return max(acescg, vec3(0.0));
+}
+
+// Maps output coordinates -> ActiveArea coordinates based on TIFF Orientation
+ivec2 mapOrientationToActive(ivec2 outCoord) {
     uint orient = uParams.metaInfo.y;
-    int rawW = int(uParams.dims.x);
-    int rawH = int(uParams.dims.y);
+    int actW = int(uParams.metaInfo.z);
+    int actH = int(uParams.metaInfo.w);
     if (orient == 6u) {
-        // 90 deg CW: out(x, y) comes from raw(y, rawH - 1 - x)
-        return ivec2(outCoord.y, rawH - 1 - outCoord.x);
+        return ivec2(outCoord.y, actH - 1 - outCoord.x);
     }
     if (orient == 8u) {
-        // 90 deg CCW: out(x, y) comes from raw(rawW - 1 - y, x)
-        return ivec2(rawW - 1 - outCoord.y, outCoord.x);
+        return ivec2(actW - 1 - outCoord.y, outCoord.x);
     }
     if (orient == 3u) {
-        // 180 deg
-        return ivec2(rawW - 1 - outCoord.x, rawH - 1 - outCoord.y);
+        return ivec2(actW - 1 - outCoord.x, actH - 1 - outCoord.y);
     }
     return outCoord;
 }
 
 void main() {
     ivec2 outCoord = ivec2(gl_GlobalInvocationID.xy);
-    if (outCoord.x >= int(uParams.metaInfo.z) || outCoord.y >= int(uParams.metaInfo.w)) {
+    int actW = int(uParams.metaInfo.z);
+    int actH = int(uParams.metaInfo.w);
+    if (outCoord.x >= actW || outCoord.y >= actH) {
         return;
     }
 
-    ivec2 rawCoord = mapOrientationToRaw(outCoord);
-    rawCoord = clamp(rawCoord, ivec2(0), ivec2(int(uParams.dims.x) - 1, int(uParams.dims.y) - 1));
+    ivec2 actCoord = clamp(mapOrientationToActive(outCoord), ivec2(0), ivec2(actW - 1, actH - 1));
 
     vec3 camRgb;
+    vec3 rawUnscaled;
     if (uParams.dims.z == 0u) {
         // 1-channel Bayer CFA U16 path
-        camRgb = demosaicMalvarHeCutler(rawCoord.x, rawCoord.y);
+        camRgb = demosaicMalvarHeCutler(actCoord.x, actCoord.y);
+        rawUnscaled = estimateBayerLocalClipLevel(actCoord.x, actCoord.y);
     } else {
         // 3-channel LinearRaw RGB16 path (Samsung DNG 1.7 JPEG-XL): bypass demosaic
-        uint baseIdx = (uint(rawCoord.y) * uParams.dims.x + uint(rawCoord.x)) * 3u;
+        int sx = clamp(actCoord.x + int(uParams.activeOrigin.x), 0, int(uParams.dims.x) - 1);
+        int sy = clamp(actCoord.y + int(uParams.activeOrigin.y), 0, int(uParams.dims.y) - 1);
+        uint baseIdx = (uint(sy) * uParams.dims.x + uint(sx)) * 3u;
         vec3 rawVals = vec3(
             float(readRawU16(baseIdx + 0u)),
             float(readRawU16(baseIdx + 1u)),
@@ -252,13 +337,19 @@ void main() {
         );
         vec3 blk = uParams.blackLevel.rgb;
         vec3 wht = max(uParams.whiteLevel.rgb, blk + vec3(1.0));
-        camRgb = max((rawVals - blk) / (wht - blk), vec3(0.0));
+        // Signed normalization preserves unbiased shadow read noise
+        rawUnscaled = (rawVals - blk) / (wht - blk);
 
-        // Apply PRE-demosaic OpcodeList2 GainMaps per plane (R=0, G=1, B=2)
-        camRgb.r *= evaluateGainMaps(rawCoord.y, rawCoord.x, 0u);
-        camRgb.g *= evaluateGainMaps(rawCoord.y, rawCoord.x, 1u);
-        camRgb.b *= evaluateGainMaps(rawCoord.y, rawCoord.x, 2u);
+        // Apply PRE-demosaic OpcodeList2 GainMaps per plane (R=0, G=1, B=2) in ActiveArea coords
+        camRgb = vec3(
+            rawUnscaled.r * evaluateGainMaps(actCoord.y, actCoord.x, 0u),
+            rawUnscaled.g * evaluateGainMaps(actCoord.y, actCoord.x, 1u),
+            rawUnscaled.b * evaluateGainMaps(actCoord.y, actCoord.x, 2u)
+        );
     }
+
+    // Reconstruct clipped sensor channels before Camera -> ACEScg matrix (eliminates magenta highlights!)
+    camRgb = reconstructClippedHighlights(camRgb, rawUnscaled, uParams.asShotNeutral.rgb);
 
     // Camera Native -> Linear ACEScg (AP1)
     vec3 acescg = vec3(
@@ -267,8 +358,8 @@ void main() {
         dot(uParams.camToAcesRow2.rgb, camRgb)
     );
 
-    // Clamp tiny negative matrix noise ONLY after transforming into wide-gamut ACEScg
-    acescg = max(acescg, vec3(0.0));
+    // Luminance-preserving soft AP1 compression (handles extreme LEDs/neons without hard clip)
+    acescg = softCompressAcescgNegative(acescg);
 
     imageStore(uPass1Out, outCoord, vec4(acescg, 1.0));
 }

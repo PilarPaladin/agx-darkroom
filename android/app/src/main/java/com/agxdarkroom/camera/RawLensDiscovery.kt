@@ -23,6 +23,7 @@ data class RawLensCandidate(
     val minFocusDistance: Float = 0f,
     val isoMin: Int = 50,
     val isoMax: Int = 3200,
+    val maxAnalogIso: Int = 3200,
     val exposureNsMin: Long = 100_000L,
     val exposureNsMax: Long = 1_000_000_000L,
     val evRangeMin: Int = -20,
@@ -43,6 +44,7 @@ data class VerifiedRawLens(
     val minFocusDistance: Float,
     val isoMin: Int,
     val isoMax: Int,
+    val maxAnalogIso: Int,
     val exposureNsMin: Long,
     val exposureNsMax: Long,
     val evRangeMin: Int,
@@ -93,6 +95,7 @@ object RawLensFilter {
                 minFocusDistance = c.minFocusDistance,
                 isoMin = c.isoMin,
                 isoMax = c.isoMax,
+                maxAnalogIso = c.maxAnalogIso.coerceIn(c.isoMin, c.isoMax),
                 exposureNsMin = c.exposureNsMin,
                 exposureNsMax = c.exposureNsMax,
                 evRangeMin = c.evRangeMin,
@@ -181,6 +184,8 @@ object RawLensDiscovery {
         val focalMm = focalLengths?.firstOrNull() ?: 5.4f
 
         val isoRange: Range<Int>? = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val maxAnalogIso = chars.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY)
+            ?: (isoRange?.upper ?: 3200)
         val expRange: Range<Long>? = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val aeRange: Range<Int>? = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         val aeStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
@@ -198,6 +203,7 @@ object RawLensDiscovery {
             minFocusDistance = minFocus,
             isoMin = isoRange?.lower ?: 50,
             isoMax = isoRange?.upper ?: 3200,
+            maxAnalogIso = maxAnalogIso,
             exposureNsMin = expRange?.lower ?: 100_000L,
             exposureNsMax = expRange?.upper ?: 1_000_000_000L,
             evRangeMin = aeRange?.lower ?: -20,

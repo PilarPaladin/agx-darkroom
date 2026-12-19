@@ -388,20 +388,33 @@ ColorTransformResult computeCameraToAcescg(const DngMetadata& meta,
         return meta.hasForwardMatrix1 ? fm1 : fm2;
     };
 
-    // Validate AsShotNeutral (fallback to 1,1,1 if invalid)
-    Vec3 asShotNeutral = {
+    // Validate AnalogBalance (tag 50727; default identity 1,1,1)
+    const Mat3 abMat = diagMat3(
+        meta.analogBalance[0] > 1e-5f ? static_cast<double>(meta.analogBalance[0]) : 1.0,
+        meta.analogBalance[1] > 1e-5f ? static_cast<double>(meta.analogBalance[1]) : 1.0,
+        meta.analogBalance[2] > 1e-5f ? static_cast<double>(meta.analogBalance[2]) : 1.0
+    );
+
+    // Validate AsShotNeutral (fallback to 1,1,1) and normalize consistently to green = 1.0
+    // so DNGs with AsShotNeutral.g != 1.0 never suffer an exposure jump when Temp/Tint != 0.
+    Vec3 rawAsShot = {
         meta.asShotNeutral[0] > 1e-5f ? static_cast<double>(meta.asShotNeutral[0]) : 1.0,
         meta.asShotNeutral[1] > 1e-5f ? static_cast<double>(meta.asShotNeutral[1]) : 1.0,
         meta.asShotNeutral[2] > 1e-5f ? static_cast<double>(meta.asShotNeutral[2]) : 1.0
     };
+    const double gScale = rawAsShot[1];
+    const Vec3 asShotNeutral = {
+        rawAsShot[0] / gScale,
+        1.0,
+        rawAsShot[2] / gScale
+    };
 
     // Temporary WB gains for pre/post Bayer demosaic always follow AsShotNeutral
     // (normalized so green = 1.0) to minimize edge zipper artifacts during demosaicing.
-    const double gScale = asShotNeutral[1];
     result.wbGains = {
-        static_cast<float>(gScale / asShotNeutral[0]),
+        static_cast<float>(1.0 / asShotNeutral[0]),
         1.0f,
-        static_cast<float>(gScale / asShotNeutral[2])
+        static_cast<float>(1.0 / asShotNeutral[2])
     };
 
     // Fixed XYZ D50 -> Linear ACEScg (AP1, D60) matrix
@@ -417,20 +430,22 @@ ColorTransformResult computeCameraToAcescg(const DngMetadata& meta,
     if (!hasAnyCm && !hasAnyFm) {
         const Vec3 d65Xyz = {0.95047, 1.0, 1.08883};
         const Mat3 srgbToD50 = mulMat3(bradfordAdaptation(d65Xyz, kD50Xyz), kSrgbToXyzD65);
-        const Mat3 wbDiag = diagMat3((gScale / asShotNeutral[0]) * baselineGain,
+        const Mat3 wbDiag = diagMat3((1.0 / asShotNeutral[0]) * baselineGain,
                                      baselineGain,
-                                     (gScale / asShotNeutral[2]) * baselineGain);
+                                     (1.0 / asShotNeutral[2]) * baselineGain);
         result.cameraToAcescg = toFloatMat3(mulMat3(xyzD50ToAcescg, mulMat3(srgbToD50, wbDiag)));
         result.estimatedCctKelvin = 5500.f;
         return result;
     }
 
     // Step 1: Solve scene CCT and Duv from AsShotNeutral per DNG Specification Chapter 6
+    // XYZ_to_Camera = AB * CC * CM
     double sceneKelvin = 5500.0;
     double sceneDuv = 0.0;
     if (hasAnyCm) {
         for (int iter = 0; iter < 8; ++iter) {
-            const Mat3 xyzToCam = mulMat3(getInterpolatedCC(sceneKelvin), getInterpolatedCM(sceneKelvin));
+            const Mat3 abCc = mulMat3(abMat, getInterpolatedCC(sceneKelvin));
+            const Mat3 xyzToCam = mulMat3(abCc, getInterpolatedCM(sceneKelvin));
             Mat3 camToXyz{};
             if (!invertMat3(xyzToCam, camToXyz)) {
                 break;
@@ -488,7 +503,8 @@ ColorTransformResult computeCameraToAcescg(const DngMetadata& meta,
             const double targetDuv = std::clamp(sceneDuv + duvDelta, -0.05, 0.05);
             const auto [tx, ty] = cctTintToXy(evalKelvin, targetDuv);
             const Vec3 targetXyz = xyToXyz(tx, ty);
-            const Mat3 xyzToCam = mulMat3(getInterpolatedCC(evalKelvin), getInterpolatedCM(evalKelvin));
+            const Mat3 abCc = mulMat3(abMat, getInterpolatedCC(evalKelvin));
+            const Mat3 xyzToCam = mulMat3(abCc, getInterpolatedCM(evalKelvin));
             const Vec3 camNeutral = mulMat3Vec3(xyzToCam, targetXyz);
             if (camNeutral[0] > 1e-6 && camNeutral[1] > 1e-6 && camNeutral[2] > 1e-6) {
                 const double normG = camNeutral[1];
@@ -502,7 +518,8 @@ ColorTransformResult computeCameraToAcescg(const DngMetadata& meta,
         if (hasAnyCm) {
             const auto [sx, sy] = stockIlluminantToXy(evalKelvin);
             const Vec3 stockXyz = xyToXyz(sx, sy);
-            const Mat3 xyzToCam = mulMat3(getInterpolatedCC(evalKelvin), getInterpolatedCM(evalKelvin));
+            const Mat3 abCc = mulMat3(abMat, getInterpolatedCC(evalKelvin));
+            const Mat3 xyzToCam = mulMat3(abCc, getInterpolatedCM(evalKelvin));
             const Vec3 stockCamNeutral = mulMat3Vec3(xyzToCam, stockXyz);
             if (stockCamNeutral[0] > 1e-6 && stockCamNeutral[1] > 1e-6 && stockCamNeutral[2] > 1e-6) {
                 const double normG = stockCamNeutral[1];
@@ -512,25 +529,25 @@ ColorTransformResult computeCameraToAcescg(const DngMetadata& meta,
     }
 
     // Step 3: Build Camera Native -> CIE XYZ (D50) matrix
-    // Prefer ForwardMatrix1/2 per DNG Spec Chapter 6; fall back to inv(CC * CM) + Bradford.
+    // Prefer ForwardMatrix1/2 per DNG Spec Chapter 6: XYZ_D50 = FM * D * inv(AB * CC) * CameraRGB
+    // Fall back to inv(AB * CC * CM) + Bradford adaptation.
     Mat3 cameraToXyzD50 = kIdentityMat3;
-    const Mat3 cc = getInterpolatedCC(evalKelvin);
-    Mat3 ccInv = kIdentityMat3;
-    if (!invertMat3(cc, ccInv)) {
-        ccInv = kIdentityMat3;
+    const Mat3 abCc = mulMat3(abMat, getInterpolatedCC(evalKelvin));
+    Mat3 abCcInv = kIdentityMat3;
+    if (!invertMat3(abCc, abCcInv)) {
+        abCcInv = kIdentityMat3;
     }
 
     if (hasAnyFm) {
         const Mat3 fm = getInterpolatedFM(evalKelvin);
-        const Vec3 refNeutral = mulMat3Vec3(ccInv, activeNeutral);
+        const Vec3 refNeutral = mulMat3Vec3(abCcInv, activeNeutral);
         const double d0 = (std::fabs(refNeutral[0]) > 1e-6) ? (1.0 / refNeutral[0]) : 1.0;
         const double d1 = (std::fabs(refNeutral[1]) > 1e-6) ? (1.0 / refNeutral[1]) : 1.0;
         const double d2 = (std::fabs(refNeutral[2]) > 1e-6) ? (1.0 / refNeutral[2]) : 1.0;
-        // XYZ_D50 = FM * D * inv(CC) * CameraRGB
-        cameraToXyzD50 = mulMat3(fm, mulMat3(diagMat3(d0, d1, d2), ccInv));
+        cameraToXyzD50 = mulMat3(fm, mulMat3(diagMat3(d0, d1, d2), abCcInv));
     } else {
         const Mat3 cm = getInterpolatedCM(evalKelvin);
-        const Mat3 xyzToCam = mulMat3(cc, cm);
+        const Mat3 xyzToCam = mulMat3(abCc, cm);
         Mat3 camToXyz = kIdentityMat3;
         if (invertMat3(xyzToCam, camToXyz)) {
             const Vec3 srcWhite = mulMat3Vec3(camToXyz, activeNeutral);

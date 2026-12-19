@@ -248,10 +248,18 @@ struct ParsedIfd {
     CfaPattern cfaPattern = CfaPattern::RGGB;
 
     bool hasBlackLevel = false;
-    std::array<float, 4> blackLevel{0.f, 0.f, 0.f, 0.f};
+    std::vector<double> blackLevelRaw;
+    bool hasBlackLevelRepeatDim = false;
+    std::array<uint32_t, 2> blackLevelRepeatDim{1u, 1u};
+
+    bool hasLinearizationTable = false;
+    std::vector<uint16_t> linearizationTable;
 
     bool hasWhiteLevel = false;
     std::array<float, 4> whiteLevel{65535.f, 65535.f, 65535.f, 65535.f};
+
+    bool hasAnalogBalance = false;
+    std::array<float, 3> analogBalance{1.f, 1.f, 1.f};
 
     bool hasAsShotNeutral = false;
     std::array<float, 3> asShotNeutral{1.f, 1.f, 1.f};
@@ -460,24 +468,30 @@ void parseIfdRecursive(const TiffReader& r,
                 if (!v.empty()) ifd.exifIfdOffset = v[0];
                 break;
             }
-            case 50714: { // BlackLevel
-                auto vals = readNumericArray(r, e, 16);
-                if (!vals.empty()) {
-                    ifd.hasBlackLevel = true;
-                    if (vals.size() == 1) {
-                        ifd.blackLevel.fill(static_cast<float>(vals[0]));
-                    } else if (vals.size() == 3) {
-                        ifd.blackLevel = {
-                            static_cast<float>(vals[0]),
-                            static_cast<float>(vals[1]),
-                            static_cast<float>(vals[2]),
-                            static_cast<float>(vals[1])
-                        };
-                    } else {
-                        for (size_t k = 0; k < 4; ++k) {
-                            ifd.blackLevel[k] = static_cast<float>(vals[k % vals.size()]);
-                        }
+            case 50712: { // LinearizationTable (SHORT LUT)
+                auto v = readU32Array(r, e);
+                if (!v.empty() && v.size() <= 65536u) {
+                    ifd.linearizationTable.resize(v.size());
+                    for (size_t k = 0; k < v.size(); ++k) {
+                        ifd.linearizationTable[k] = static_cast<uint16_t>(std::min(v[k], 65535u));
                     }
+                    ifd.hasLinearizationTable = true;
+                }
+                break;
+            }
+            case 50713: { // BlackLevelRepeatDim (SHORT[2]: rows, cols)
+                auto v = readU32Array(r, e);
+                if (v.size() >= 2 && v[0] >= 1u && v[1] >= 1u) {
+                    ifd.blackLevelRepeatDim = {v[0], v[1]};
+                    ifd.hasBlackLevelRepeatDim = true;
+                }
+                break;
+            }
+            case 50714: { // BlackLevel (resolved after IFD parse using SamplesPerPixel & BlackLevelRepeatDim)
+                auto vals = readNumericArray(r, e, 64);
+                if (!vals.empty()) {
+                    ifd.blackLevelRaw = std::move(vals);
+                    ifd.hasBlackLevel = true;
                 }
                 break;
             }
@@ -506,6 +520,18 @@ void parseIfdRecursive(const TiffReader& r,
             case 50722: readMat3(ifd.colorMatrix2, ifd.hasColorMatrix2); break;
             case 50723: readMat3(ifd.cameraCalib1, ifd.hasCameraCalib1); break;
             case 50724: readMat3(ifd.cameraCalib2, ifd.hasCameraCalib2); break;
+            case 50727: { // AnalogBalance (RATIONAL[3])
+                auto vals = readNumericArray(r, e, 3);
+                if (vals.size() == 3 && vals[0] > 1e-5 && vals[1] > 1e-5 && vals[2] > 1e-5) {
+                    ifd.analogBalance = {
+                        static_cast<float>(vals[0]),
+                        static_cast<float>(vals[1]),
+                        static_cast<float>(vals[2])
+                    };
+                    ifd.hasAnalogBalance = true;
+                }
+                break;
+            }
             case 50728: { // AsShotNeutral
                 auto vals = readNumericArray(r, e, 3);
                 if (vals.size() == 3) {
@@ -1005,25 +1031,93 @@ DngLoadResult loadDngFromMemory(const uint8_t* data, size_t size) {
                         : (ifd0.hasCfaPattern ? ifd0.cfaPattern : CfaPattern::RGGB);
     }
 
+    auto setActiveAreaValidated = [&](const std::array<uint32_t, 4>& aa) -> bool {
+        if (aa[2] > aa[0] && aa[3] > aa[1] && aa[2] <= meta.height && aa[3] <= meta.width) {
+            meta.activeTop = aa[0];
+            meta.activeLeft = aa[1];
+            meta.activeBottom = aa[2];
+            meta.activeRight = aa[3];
+            return true;
+        }
+        return false;
+    };
+
+    bool activeValid = false;
     if (rawIfd.hasActiveArea) {
-        meta.activeTop = rawIfd.activeArea[0];
-        meta.activeLeft = rawIfd.activeArea[1];
-        meta.activeBottom = rawIfd.activeArea[2];
-        meta.activeRight = rawIfd.activeArea[3];
-    } else if (ifd0.hasActiveArea) {
-        meta.activeTop = ifd0.activeArea[0];
-        meta.activeLeft = ifd0.activeArea[1];
-        meta.activeBottom = ifd0.activeArea[2];
-        meta.activeRight = ifd0.activeArea[3];
-    } else {
+        activeValid = setActiveAreaValidated(rawIfd.activeArea);
+    }
+    if (!activeValid && ifd0.hasActiveArea) {
+        activeValid = setActiveAreaValidated(ifd0.activeArea);
+    }
+    if (!activeValid) {
         meta.activeTop = 0;
         meta.activeLeft = 0;
         meta.activeBottom = meta.height;
         meta.activeRight = meta.width;
     }
 
-    if (rawIfd.hasBlackLevel) meta.blackLevel = rawIfd.blackLevel;
-    else if (ifd0.hasBlackLevel) meta.blackLevel = ifd0.blackLevel;
+    // Resolve BlackLevel using SamplesPerPixel and BlackLevelRepeatDim (tag 50713)
+    const ParsedIfd* blIfd = rawIfd.hasBlackLevel ? &rawIfd : (ifd0.hasBlackLevel ? &ifd0 : nullptr);
+    if (blIfd && !blIfd->blackLevelRaw.empty()) {
+        const auto& vals = blIfd->blackLevelRaw;
+        const std::array<uint32_t, 2> repDim =
+            blIfd->hasBlackLevelRepeatDim ? blIfd->blackLevelRepeatDim :
+            (ifd0.hasBlackLevelRepeatDim ? ifd0.blackLevelRepeatDim : std::array<uint32_t, 2>{1u, 1u});
+
+        if (vals.size() == 1) {
+            meta.blackLevel.fill(static_cast<float>(vals[0]));
+        } else if (meta.samplesPerPixel == 3u) {
+            // LinearRaw (3-plane interleaved per repeat cell: [row][col][plane])
+            if (vals.size() % 3u == 0u) {
+                const size_t cellCount = vals.size() / 3u;
+                double sumPlane[3] = {0.0, 0.0, 0.0};
+                for (size_t c = 0; c < cellCount; ++c) {
+                    sumPlane[0] += vals[c * 3u + 0u];
+                    sumPlane[1] += vals[c * 3u + 1u];
+                    sumPlane[2] += vals[c * 3u + 2u];
+                }
+                const double inv = 1.0 / static_cast<double>(cellCount);
+                meta.blackLevel = {
+                    static_cast<float>(sumPlane[0] * inv),
+                    static_cast<float>(sumPlane[1] * inv),
+                    static_cast<float>(sumPlane[2] * inv),
+                    static_cast<float>(sumPlane[1] * inv)
+                };
+            } else {
+                meta.blackLevel = {
+                    static_cast<float>(vals[0]),
+                    static_cast<float>(vals[1 % vals.size()]),
+                    static_cast<float>(vals[2 % vals.size()]),
+                    static_cast<float>(vals[1 % vals.size()])
+                };
+            }
+        } else {
+            // 1-channel Bayer CFA: map repeat pattern onto 2x2 CFA phase quad
+            const uint32_t rRows = repDim[0];
+            const uint32_t rCols = repDim[1];
+            if (rRows >= 2u && rCols >= 2u &&
+                vals.size() >= static_cast<size_t>(rRows) * static_cast<size_t>(rCols)) {
+                double phaseSum[4] = {0.0, 0.0, 0.0, 0.0};
+                uint32_t phaseCnt[4] = {0u, 0u, 0u, 0u};
+                for (uint32_t rr = 0; rr < rRows; ++rr) {
+                    for (uint32_t cc = 0; cc < rCols; ++cc) {
+                        const uint32_t phase = ((rr & 1u) << 1u) | (cc & 1u);
+                        phaseSum[phase] += vals[static_cast<size_t>(rr) * rCols + cc];
+                        ++phaseCnt[phase];
+                    }
+                }
+                for (size_t k = 0; k < 4; ++k) {
+                    meta.blackLevel[k] = phaseCnt[k] > 0
+                        ? static_cast<float>(phaseSum[k] / static_cast<double>(phaseCnt[k]))
+                        : 0.f;
+                }
+            } else {
+                for (size_t k = 0; k < 4; ++k) {
+                    meta.blackLevel[k] = static_cast<float>(vals[k % vals.size()]);
+                }
+            }
+        }
+    }
 
     if (rawIfd.hasWhiteLevel) {
         meta.whiteLevel = rawIfd.whiteLevel;
@@ -1046,6 +1140,9 @@ DngLoadResult loadDngFromMemory(const uint8_t* data, size_t size) {
     };
 
     bool dummy = false;
+    pickFromRawOrIfd0([](const ParsedIfd& x) { return x.analogBalance; },
+                      [](const ParsedIfd& x) { return x.hasAnalogBalance; },
+                      meta.analogBalance, dummy);
     pickFromRawOrIfd0([](const ParsedIfd& x) { return x.asShotNeutral; },
                       [](const ParsedIfd& x) { return x.hasAsShotNeutral; },
                       meta.asShotNeutral, dummy);
@@ -1114,6 +1211,18 @@ DngLoadResult loadDngFromMemory(const uint8_t* data, size_t size) {
                 result.error = decodeErr;
                 return result;
             }
+        }
+    }
+
+    // Apply DNG LinearizationTable (tag 50712) cleanly right after decoding pixels
+    const ParsedIfd* linIfd = rawIfd.hasLinearizationTable
+        ? &rawIfd
+        : (ifd0.hasLinearizationTable ? &ifd0 : nullptr);
+    if (linIfd && !linIfd->linearizationTable.empty()) {
+        const auto& lut = linIfd->linearizationTable;
+        const size_t maxIdx = lut.size() - 1u;
+        for (uint16_t& px : result.image.pixels) {
+            px = lut[std::min<size_t>(px, maxIdx)];
         }
     }
 
