@@ -44,7 +44,7 @@
     1. **`Stocks`** — Compact horizontal film roll strip (smaller sleek One UI chips for Portra 400, 800T, Tri-X 400, Velvia 50, Gold 200).
     2. **`Light`** — Custom One UI **horizontal tick-mark ruler dial** with subtle haptic detents for Push/Pull EV (`-3.0 .. +3.0 EV`).
     3. **`Color`** — Compact segmented pill (`Assisted` / `Pure Analog`) + One UI tick-rulers for Temp/Tint (Assisted) or subtractive C / M / Y Enlarger (Pure Analog).
-    4. **`Optics`** — One UI tick-rulers for Halation & Grain + `23/28/35/50mm` framing pills.
+    4. **`Optics`** — Optional **Lens selector** (`Native Off` · `Auto-Pair` · `Summilux 35` · `Super Speed 35` · `Nikkor-O 35` · `Biogon 35`) + **`Optical Stop`** dial (`f/1.4 → f/8`, *"Controls spherical glow, coma, flare & vignetting — no fake bokeh"*), One UI tick-rulers for Halation & Grain, and `23/28/35/50mm` framing pills.
     5. **`Physics`** — `Hybrid` vs `Monte Carlo` selector, Split-Screen Wipe toggle, X-Ray stage pills (`Final`, `Linear RAW`, `Halation`, `Density`), **3D Grain Microscope** button, and expandable **Live Bath Telemetry** card.
 
 ### 1.5 Full-Frame Layer-by-Layer 1:1 Direct Monte Carlo (~14.7B Unique Crystals)
@@ -86,6 +86,24 @@
     - **Layer Filters & Toggles:** `All layers` / `Red (0–3 µm)` / `Green (4–7 µm)` / `Blue (8–11 µm)`, **`Show negative`** (true C/M/Y dyes vs. R/G/B), and **`Unexposed crystals`** (dormant crystals that didn't hit the 4-photon `Erlang-4` threshold).
     - **HUD:** Top-left zoom + 3-layer Z-depth legend, bottom-left dynamic **`10 µm` physical scale bar**, bottom-right **`Full frame` crosshair minimap** (tap/drag to inspect any part of the photo live), and `-` / `+` zoom buttons.
 
+### 1.9 Optional Patent Lens Optics (`Pass 1.5A/B/C` — Linear ACEScg Pre-Film Light Transport)
+- **Optional Toggle (Avoids Forced Double-Convolution):** Default/toggleable `Native (Off)` | `Auto-Pair` | Custom lens + **`Optical Stop`** dial (`f/1.4 → f/8`, explicitly labeled as controlling spherical glow, coma, flare & vignetting — **never fake 3D AI bokeh**).
+- **4 Patent-Traced 35mm Pairings (Mix-and-Matchable with Any Stock):**
+  1. **Leica Summilux-M 35mm f/1.4 (Pre-ASPH) ↔ Portra 400** (Mandler spherical aberration "Leica Glow", 10-blade iris).
+  2. **Arriflex / Zeiss Distagon 35mm T1.3 (Super Speed) ↔ CineStill 800T** (edge coma/astigmatism, warm early-coating glare, **3-blade triangular** aperture ghosts feeding into 800T halation).
+  3. **Nikkor-O Auto 35mm f/2 (1965) ↔ Kodak Tri-X 400** (high center micro-contrast, retrofocus barrel distortion, strong corner vignetting, 7-blade iris).
+  4. **Zeiss Biogon 35mm f/2.8 ↔ Fujifilm Velvia 50** (`<0.3%` distortion, corner-to-corner sharpness, deep natural $\cos^4\theta$ vignetting, Zeiss T\* contrast, 10-blade iris).
+- **Offline Spectral Ray-Tracer (`tools/lens-raytrace/`):**
+  - Traces published optical patent element prescriptions (radii, thickness, $n_d$, $V_d$) across **7–9 spectral wavelengths (`400–680 nm`)** integrated against **CIE 1931 $\bar{x},\bar{y},\bar{z}(\lambda)$** (NOT sRGB wavelengths applied blindly to AP1 — prevents imaginary-primary AP1 Blue fringing!).
+  - Bakes radial distortion, spectral LCA, differential core coma/astigmatism PSF, spherical-halo/glare mip weights, $\cos^4\theta$ + cat's-eye vignetting, and the **top 4–6 two-bounce reflection transfer matrices** into `film-core/optics/lens_profiles.cpp`.
+- **Free 24mm → 35mm Overscan (Crop *Inside* Pass 1.5, Never Before):**
+  - Pass 1.5 samples directly from the **uncropped full-sensor `uPass1Out` VRAM cache** and outputs the target 35mm (`1.52×`) crop — eliminating clamped/smeared borders on barrel distortion/LCA and letting bright **off-frame streetlights** physically cast real veiling glare and two-bounce ghosts into the 35mm shot.
+- **3 Modular Sub-Passes (`~3–4.5 ms` total on 2 MP proxy in Linear ACEScg before Pass 2/3):**
+  1. **`lens_core.comp` (Pass 1.5A, ~1.5–2 ms):** Uncropped overscan sample → Brown-Conrady distortion, physical CIE XYZ/LMS spectral LCA, tight 5×5/7×7 differential off-axis coma/astigmatism PSF (preserving center sharpness to avoid double-blur), and $\cos^4\theta$ + cat's-eye vignetting.
+  2. **`lens_glare_mip.comp` (Pass 1.5B, ~1–1.5 ms):** 5-level **Dual-Kawase** Linear ACEScg mip-pyramid (from overscanned frame) weighted by patent spherical-aberration ("Leica Glow") and veiling-glare curves, blended energy-conservingly.
+  3. **`lens_ghosts.comp` (Pass 1.5C, ~0.5–1 ms):** Downsampled overscanned bright-emitter grid (`~96×72`) thresholding hot Linear ACEScg sources → instanced polygon aperture-blade two-bounce ghosts across the optical axis with real coating tint & pupil clipping.
+- **Radiometry Invariant:** Continue reading `BaselineExposure` (DNG tag `50730`) dynamically per file (never hardcode `+3.0 EV`) with Camera2 `CONTROL_POST_RAW_SENSITIVITY_BOOST = 100`.
+
 ---
 
 ## 2. Next-Session Swarm Roster & Strict File Ownership
@@ -113,6 +131,7 @@ Launch a **lean 5-agent swarm** with zero overlapping file writes *(token-effici
 4. **Phase 2 (`android-ui-oneui`):** Consume `ui-researcher` icons + `android-camera-data` + `vulkan-engineer` progressive callback to deliver the full Samsung One UI Camera, Film Roll, and Darkroom overhaul.
 5. **Commit 3 (`feat(ui): Samsung One UI overhaul for Camera, Film Roll negative lightbox, and Darkroom editor`):** Land `android-ui-oneui` + `ui-researcher` icons after `verifier` signs off on full APK build, JUnit tests, and live S23+ hardware test!
 6. **Commit 4 (`feat(microscope): interactive 3D Grain & Dye-Cloud Microscope from deterministic Pass 3B crystal hash`):** Add the real-time 60–120 fps 3D Emulsion Microscope compute sampler (`film-core/`) + interactive 3D slab viewer & One UI controls (`android/`), launched directly from the Darkroom `Microscope` button and verified on S23+.
+7. **Commit 5 (`feat(optics): optional Pass 1.5A/B/C patent-traced vintage lens simulation with free overscan, Dual-Kawase glow/glare, and two-bounce ghosts`):** Add offline spectral Snell's-law raytracer (`tools/lens-raytrace/`), `film-core/optics/` + `lens_core.comp` / `lens_glare_mip.comp` / `lens_ghosts.comp` (with CIE XYZ/LMS dispersion and uncropped sensor overscan), Darkroom `Optics` lens selector + `Optical Stop` dial, and S23+ GPU timing verification (`~3–4.5 ms` proxy).
 
 ---
 
