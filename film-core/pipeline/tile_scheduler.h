@@ -42,6 +42,7 @@ struct OutputPushConstants {
     float enlargerC = 0.0f;
     float enlargerM = 0.0f;
     float enlargerY = 0.0f;
+    uint32_t applyInlineDir = 0;
 };
 
 struct TileDispatchContext {

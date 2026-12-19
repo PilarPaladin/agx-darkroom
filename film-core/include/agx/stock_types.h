@@ -127,11 +127,25 @@ struct alignas(16) FilmStockUBO {
 
     // [0..2] panchromatic R, G, B spectral weights (for B&W stocks), [3] silver paper warm tint
     alignas(16) float bwSpectralWeights[4];
+
+    // Multi-speed 3-stratum Monte Carlo emulsion parameters (Fast / Medium / Slow)
+    // [0] wFast, [1] wMed, [2] wSlow (sum = 1.0), [3] fogProb (spontaneous chemical/thermal fog p_fog)
+    alignas(16) float mcStrataWeights[4];
+
+    // [0] log10ShiftFast, [1] log10ShiftMed, [2] log10ShiftSlow, [3] crystalVolumeExp (2.0 T-grain, 3.0 cubic)
+    alignas(16) float mcStrataLogSpeed[4];
+
+    // [0] logRFast, [1] logRMed, [2] logRSlow, [3] couplerExhaustion (Nutting/Beer-Lambert saturation gain)
+    alignas(16) float mcStrataRadius[4];
+
+    // Pass 3C spatial DIR coupler diffusion & vertical Beer-Lambert depth attenuation
+    // [0] radiusFrac (15-25um chemical spread), [1] intraAcutance (Mackie lines), [2] interStrength, [3] depthAtten
+    alignas(16) float dirSpatialParams[4];
 };
 
-static_assert(sizeof(FilmStockUBO) == 21 * 16, "FilmStockUBO size must match std140 GLSL block");
+static_assert(sizeof(FilmStockUBO) == 25 * 16, "FilmStockUBO size must match std140 GLSL block");
 static_assert(sizeof(FilmStockUBO) % 16 == 0, "FilmStockUBO must be 16-byte aligned for std140");
-static_assert(offsetof(FilmStockUBO, bwSpectralWeights) == 20 * 16, "FilmStockUBO field offset mismatch");
+static_assert(offsetof(FilmStockUBO, dirSpatialParams) == 24 * 16, "FilmStockUBO field offset mismatch");
 
 struct FilmStockInfo {
     StockId id;

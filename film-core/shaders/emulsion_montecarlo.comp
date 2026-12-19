@@ -3,20 +3,21 @@
 
 #include "common_ubo.glsl"
 
-// Pass 3B: Physical Monte Carlo Silver Halide Emulsion
-// Single-pass 3x3 neighborhood-hashed overlapping dye-cloud simulation:
-//   - Stateless PCG32 PRNG seeded by (cellX, cellY, layerIdx, crystalIdx, mcSeed)
-//   - Log-normal crystal radius distribution
-//   - Poisson photon arrivals with 4-photon latent image threshold
-//   - Overlapping Gaussian CMY dye clouds (or monochrome silver clumps for Tri-X 400)
-//   - Shared 3x3 DIR coupler inhibition matrix
+// Pass 3B: Max-Honesty Physical Monte Carlo Silver Halide Emulsion
+// Zero Hybrid (Pass 3A) blending — 100% pure crystal simulation on BOTH full-res and proxy:
+//   - 3 speed strata per layer (Fast / Medium / Slow) with vertical Beer-Lambert depth attenuation
+//   - Log-normal crystal radius per stratum; r^2 capture/mass (T-grain) vs r^3 (cubic Tri-X 400)
+//   - Exact Erlang-4 / Gamma(4,1) Poisson photon arrival threshold + spontaneous chemical fog (p_fog)
+//   - Nutting's Law / Beer-Lambert additive optical density superposition + local coupler exhaustion
+//   - 100% independent C/M/Y emulsion layers (spatial DIR coupling runs in Pass 3C dir_diffusion.comp)
+//   - Pure-MC 2x2 stratified sub-pixel aperture integration on <2500px proxy (zero Hybrid cheat!)
 //
 // MANDATORY TDR GUARDRAIL: Dispatched strictly in 128x128 spatial tiles by tile_scheduler.cpp.
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(rgba16f, set = 0, binding = 0) readonly uniform image2D uPass2In;
-layout(rgba16f, set = 0, binding = 1) writeonly uniform image2D uPass3Out;
+layout(rgba16f, set = 0, binding = 1) writeonly uniform image2D uPass3RawOut;
 
 layout(std140, set = 0, binding = 2) uniform FilmStockBlock {
     FilmStockData stock;
@@ -37,8 +38,7 @@ layout(push_constant) uniform MonteCarloPC {
 } pc;
 
 // Exact Erlang-k / Gamma(k,1) Poisson arrival threshold test:
-// Mathematically identical to P(Poisson(lambda) >= k) for all lambda >= 0,
-// with zero variable-length loops and zero approximation.
+// Mathematically identical to P(Poisson(lambda) >= k) for all lambda >= 0.
 bool testPoissonThresholdErlang(float lambda, int k, inout uint rng) {
     if (lambda <= 0.0) {
         return false;
@@ -50,88 +50,144 @@ bool testPoissonThresholdErlang(float lambda, int k, inout uint rng) {
     return negLogProd <= lambda;
 }
 
-float simulateLayerMcFraction(
+// Evaluates 3-stratum (Fast / Medium / Slow) Nutting/Beer-Lambert optical density
+// for a single emulsion layer at virtual micro-cell coordinate `virtualPos`.
+float simulateLayerMultiStrata(
     vec2 virtualPos,
-    ivec2 baseCell,
     float cellPitchPx,
     uint layerIdx,
     bool isMono,
-    bool isSlide
+    bool isSlide,
+    int totalCrystalsPerCell
 ) {
-    int crystalsPerCell = clamp(int(round(stock.mcCrystalParams.x)), 4, 96);
-    float logRMean = stock.mcCrystalParams.y;
-    float logRSigma = stock.mcCrystalParams.z;
+    ivec2 baseCell = ivec2(floor(virtualPos));
+    float sigmaR = stock.mcCrystalParams.z;
     int latentK = clamp(int(round(stock.mcCrystalParams.w)), 1, 8);
-    float sensitivity = stock.mcSensitivity[layerIdx];
+    float baseSens = stock.mcSensitivity[layerIdx];
     float dyeCloudScale = max(stock.mcSensitivity.w, 0.5);
+    float fogProb = clamp(stock.mcStrataWeights.w, 0.0, 0.15);
+    float volExp = clamp(stock.mcStrataLogSpeed.w, 1.5, 3.5);
+    float couplerSat = max(stock.mcStrataRadius.w, 0.5);
+    float depthAtten = max(stock.dirSpatialParams.w, 0.0);
 
-    float devWeight = 0.0;
-    float totalWeight = 0.0;
+    // Tri-pack vertical light attenuation (Top Blue=2 -> Mid Green=1 -> Bottom Red=0)
+    float packDepthFactor = isMono ? 1.0 : exp(-depthAtten * 0.35 * float(2u - layerIdx));
 
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            ivec2 cell = baseCell + ivec2(dx, dy);
+    // Partition total crystal count across Fast (0), Medium (1), Slow (2) strata
+    vec3 wStrata = max(stock.mcStrataWeights.xyz, vec3(0.05));
+    wStrata /= (wStrata.x + wStrata.y + wStrata.z);
 
-            for (int cIdx = 0; cIdx < crystalsPerCell; ++cIdx) {
-                uint rng = pcgSeed5(
-                    uint(cell.x),
-                    uint(cell.y),
-                    layerIdx,
-                    uint(cIdx),
-                    pc.mcSeed
-                );
+    int nFast = max(4, int(round(float(totalCrystalsPerCell) * wStrata.x)));
+    int nMed  = max(4, int(round(float(totalCrystalsPerCell) * wStrata.y)));
+    int nSlow = max(4, totalCrystalsPerCell - nFast - nMed);
+    int strataCounts[3] = int[3](nFast, nMed, nSlow);
 
-                // Crystal center within virtual micro-cell [0, 1)^2
-                float ux = pcgFloat01(rng);
-                float uy = pcgFloat01(rng);
-                vec2 crystalPos = vec2(cell) + vec2(ux, uy);
+    float nuttingSum = 0.0;
+    const float kLog10E = 0.43429448;
+    const float kInvTwoPi = 0.15915494;
 
-                // Log-normal silver halide crystal radius; sigma clamped to [0.28, 0.48]
-                // so >96% of Gaussian dye cloud energy sits cleanly inside the 3x3 stencil.
-                vec2 norm2 = sampleNormal2(rng);
-                float radius = exp(logRMean + logRSigma * norm2.x);
-                float sigma = clamp(radius * dyeCloudScale, 0.28, 0.48);
-                float sigma2 = sigma * sigma;
+    for (int s = 0; s < 3; ++s) {
+        int nS = strataCounts[s];
+        float wS = wStrata[s];
+        float muS = stock.mcStrataRadius[s];
+        float logSpeedShift = stock.mcStrataLogSpeed[s];
 
-                // Early distance cull outside 3.0-sigma dye cloud footprint
-                vec2 diff = virtualPos - crystalPos;
-                float dist2 = dot(diff, diff);
-                if (dist2 > 9.0 * sigma2) {
-                    continue;
-                }
+        // Vertical Beer-Lambert flux attenuation through upper speed strata (Fast shades Med shades Slow)
+        float stratumDepthAtten = exp(-depthAtten * float(s)) * packDepthFactor;
+        // Median-normalized sensitivity so logSpeedShift controls speed cleanly regardless of radius/volExp
+        float etaS = baseSens * pow(10.0, logSpeedShift) * stratumDepthAtten * exp(-volExp * muS);
+        // E[r^p] normalization for Nutting optical area/volume superposition
+        float invMeanG = exp(-(volExp * muS + 0.5 * volExp * volExp * sigmaR * sigmaR));
 
-                // Weight-normalized physical dye mass proportional to crystal area (r^2)
-                float captureArea = radius * radius;
-                float w = captureArea * exp(-0.5 * dist2 / sigma2);
-                totalWeight += w;
+        float stratumAccum = 0.0;
+        uint layerStratumKey = layerIdx * 4u + uint(s);
 
-                // Sample local exposure at the crystal's physical image position
-                vec2 crystalWorkPos = crystalPos * cellPitchPx - vec2(float(pc.roiOriginX), float(pc.roiOriginY));
-                ivec2 sampleCoord = clamp(
-                    ivec2(floor(crystalWorkPos)),
-                    ivec2(0),
-                    ivec2(int(pc.workWidth) - 1, int(pc.workHeight) - 1)
-                );
-                vec3 localExp = max(imageLoad(uPass2In, sampleCoord).rgb, vec3(0.0));
-                float eLayer = isMono
-                    ? dot(localExp, stock.bwSpectralWeights.rgb)
-                    : localExp[layerIdx];
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                ivec2 cell = baseCell + ivec2(dx, dy);
 
-                // Exact Erlang-k Poisson photon arrival test (latent image threshold k = 4)
-                float lambda = eLayer * sensitivity * captureArea;
-                bool exposed = testPoissonThresholdErlang(lambda, latentK, rng);
+                for (int cIdx = 0; cIdx < nS; ++cIdx) {
+                    uint rng = pcgSeed5(
+                        uint(cell.x),
+                        uint(cell.y),
+                        layerStratumKey,
+                        uint(cIdx),
+                        pc.mcSeed
+                    );
 
-                // Negative (C-41/B&W): exposed crystals form dye.
-                // Slide positive (E-6 reversal): unexposed crystals form positive dye.
-                bool formsDye = isSlide ? (!exposed) : exposed;
-                if (formsDye) {
-                    devWeight += w;
+                    float ux = pcgFloat01(rng);
+                    float uy = pcgFloat01(rng);
+                    vec2 crystalPos = vec2(cell) + vec2(ux, uy);
+
+                    // Log-normal silver halide crystal radius; dye cloud sigma clamped strictly inside 3x3 stencil
+                    vec2 norm2 = sampleNormal2(rng);
+                    float radius = exp(muS + sigmaR * norm2.x);
+                    float sigma = clamp(radius * dyeCloudScale, 0.28, 0.48);
+                    float sigma2 = sigma * sigma;
+
+                    // Early distance cull outside 3.0-sigma Gaussian dye cloud footprint
+                    vec2 diff = virtualPos - crystalPos;
+                    float dist2 = dot(diff, diff);
+                    if (dist2 > 9.0 * sigma2) {
+                        continue;
+                    }
+
+                    // Sample local scene irradiance at the crystal's physical image position
+                    vec2 crystalWorkPos = crystalPos * cellPitchPx - vec2(float(pc.roiOriginX), float(pc.roiOriginY));
+                    ivec2 sampleCoord = clamp(
+                        ivec2(floor(crystalWorkPos)),
+                        ivec2(0),
+                        ivec2(int(pc.workWidth) - 1, int(pc.workHeight) - 1)
+                    );
+                    vec3 localExp = max(imageLoad(uPass2In, sampleCoord).rgb, vec3(0.0));
+                    float eLayer = isMono
+                        ? dot(localExp, stock.bwSpectralWeights.rgb)
+                        : localExp[layerIdx];
+
+                    // Capture cross-section: r^2 (tabular T-grain) vs r^3 (cubic Tri-X 400)
+                    float gVal = (volExp > 2.5) ? (radius * radius * radius) : (radius * radius);
+                    float lambda = eLayer * etaS * gVal;
+
+                    // Exact Silberstein-Webb Erlang-4 photon threshold + stochastic spontaneous fog
+                    bool exposed = testPoissonThresholdErlang(lambda, latentK, rng);
+                    bool fogged = (fogProb > 0.0) && (pcgFloat01(rng) < fogProb);
+
+                    // Negative (C-41/B&W): exposed or fogged crystals develop dye.
+                    // Slide positive (E-6 reversal): unexposed, non-fogged crystals form positive dye.
+                    bool formsDye = isSlide ? (!exposed && !fogged) : (exposed || fogged);
+
+                    if (formsDye) {
+                        // Nutting's Law additive optical density contribution (proportional to crystal area/volume)
+                        float relMass = gVal * invMeanG;
+                        float gauss = (kInvTwoPi / sigma2) * exp(-0.5 * dist2 / sigma2);
+                        stratumAccum += relMass * gauss;
+                    }
                 }
             }
         }
+
+        nuttingSum += wS * (stratumAccum / float(nS));
     }
 
-    return devWeight / max(totalWeight, 1e-5);
+    // Beer-Lambert optical density superposition with local color-coupler exhaustion
+    float dOptRaw = kLog10E * couplerSat * nuttingSum;
+    float satNorm = 1.0 / max(1.0 - exp(-kLog10E * couplerSat), 1e-4);
+    float dEffFrac = (1.0 - exp(-dOptRaw)) * satNorm;
+
+    return stock.hdDMin[layerIdx] + stock.mcLayerDMax[layerIdx] * dEffFrac;
+}
+
+vec3 evaluatePureMcAtPixel(vec2 pixelPos, float cellPitchPx, bool isMono, bool isSlide, int totalCrystals) {
+    vec2 virtualPos = (pixelPos + vec2(float(pc.roiOriginX), float(pc.roiOriginY))) / cellPitchPx;
+    if (isMono) {
+        float dMono = simulateLayerMultiStrata(virtualPos, cellPitchPx, 0u, true, isSlide, totalCrystals);
+        return vec3(dMono);
+    }
+    return vec3(
+        simulateLayerMultiStrata(virtualPos, cellPitchPx, 0u, false, isSlide, totalCrystals),
+        simulateLayerMultiStrata(virtualPos, cellPitchPx, 1u, false, isSlide, totalCrystals),
+        simulateLayerMultiStrata(virtualPos, cellPitchPx, 2u, false, isSlide, totalCrystals)
+    );
 }
 
 void main() {
@@ -145,44 +201,32 @@ void main() {
         return;
     }
 
-    // Anti-aliased organic grain pitch: dye clouds span ~1.5-2.5 px FWHM (no sub-pixel aliasing)
-    float cellPitchPx = max(1.35, stock.grainParams.x * pc.effectiveShortEdge);
-    vec2 virtualPos = (vec2(px) + vec2(float(pc.roiOriginX), float(pc.roiOriginY))) / cellPitchPx;
-    ivec2 baseCell = ivec2(floor(virtualPos));
+    // Physical pitch floor >= 0.85 px preserves Velvia 50 ultra-fine pitch at full-res (0.96 px)
+    float cellPitchPx = max(0.85, stock.grainParams.x * pc.effectiveShortEdge);
+
+    // Physical Selwyn grain scaling when user adjusts Grain slider (NEVER blends Pass 3A Hybrid!)
+    float baseCrystals = clamp(stock.mcCrystalParams.x, 12.0, 192.0);
+    float gSlider = clamp(pc.userGrainStrength, 0.25, 2.5);
+    int totalCrystals = clamp(int(round(baseCrystals / (gSlider * gSlider))), 12, 192);
 
     bool isMono = stock.stockMeta.y > 0.5;
     bool isSlide = stock.stockMeta.z > 0.5;
 
-    vec3 dyeFrac;
-    if (isMono) {
-        float fMono = simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 0u, true, isSlide);
-        dyeFrac = vec3(fMono);
+    vec3 dRaw;
+    if (pc.effectiveShortEdge < 2500.0) {
+        // Proxy resolution (<2500px): 100% pure-MC 2x2 stratified sub-pixel aperture integration
+        // (models microdensitometer aperture over larger physical area; zero Hybrid blending!)
+        vec2 p = vec2(px);
+        vec3 s0 = evaluatePureMcAtPixel(p + vec2(-0.25, -0.25), cellPitchPx, isMono, isSlide, totalCrystals);
+        vec3 s1 = evaluatePureMcAtPixel(p + vec2( 0.25, -0.25), cellPitchPx, isMono, isSlide, totalCrystals);
+        vec3 s2 = evaluatePureMcAtPixel(p + vec2(-0.25,  0.25), cellPitchPx, isMono, isSlide, totalCrystals);
+        vec3 s3 = evaluatePureMcAtPixel(p + vec2( 0.25,  0.25), cellPitchPx, isMono, isSlide, totalCrystals);
+        dRaw = 0.25 * (s0 + s1 + s2 + s3);
     } else {
-        // 100% independent C/M/Y silver halide emulsion layers (coupled ONLY via 3x3 DIR matrix below)
-        dyeFrac = vec3(
-            simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 0u, false, isSlide),
-            simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 1u, false, isSlide),
-            simulateLayerMcFraction(virtualPos, baseCell, cellPitchPx, 2u, false, isSlide)
-        );
+        // Full-res / 1:1 ROI: single exact pure-MC evaluation
+        dRaw = evaluatePureMcAtPixel(vec2(px), cellPitchPx, isMono, isSlide, totalCrystals);
     }
 
-    // Physical proxy aperture-area averaging (full-res >= 2500px and 1:1 ROI remain 1.0 unattenuated).
-    // At full-res/ROI with userGrainStrength == 1.0, ZERO Hybrid blending occurs.
-    float apertureScale = (pc.effectiveShortEdge < 2500.0)
-        ? sqrt(clamp(pc.effectiveShortEdge / 3000.0, 0.35, 1.0))
-        : 1.0;
-    float effectiveGrain = pc.userGrainStrength * apertureScale;
-
-    if (abs(effectiveGrain - 1.0) > 1e-3) {
-        vec3 centerExp = max(imageLoad(uPass2In, px).rgb, vec3(0.0));
-        vec3 refResp = evalHybridRawFraction(centerExp, stock);
-        dyeFrac = clamp(mix(refResp, dyeFrac, effectiveGrain), vec3(0.0), vec3(1.0));
-    }
-
-    vec3 dRaw = stock.hdDMin.rgb + stock.mcLayerDMax.rgb * clamp(dyeFrac, vec3(0.0), vec3(1.0));
-
-    // Shared 3x3 DIR coupler inhibition matrix across developed C/M/Y dye densities
-    vec3 finalDensity = applyDirCoupling(dRaw, stock);
-
-    imageStore(uPass3Out, px, vec4(finalDensity, 1.0));
+    // Write pre-DIR raw developed density; Pass 3C (dir_diffusion.comp) applies spatial DIR + Mackie lines
+    imageStore(uPass3RawOut, px, vec4(dRaw, 1.0));
 }

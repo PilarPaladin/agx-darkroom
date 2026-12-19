@@ -11,6 +11,7 @@ namespace {
 
 constexpr float kTwoPi = 6.28318530718f;
 constexpr float kInvTwoPi = 0.15915494309f;
+constexpr float kLog10E = 0.43429448190f;
 
 uint32_t pcgHash(uint32_t v) {
     const uint32_t state = v * 747796405u + 2891336453u;
@@ -43,21 +44,13 @@ float sampleNormal(uint32_t& state) {
     return std::sqrt(-2.0f * std::log(u1)) * std::cos(kTwoPi * u2);
 }
 
-uint32_t samplePoisson(float lambda, uint32_t& state) {
-    if (lambda <= 0.0f) return 0u;
-    if (lambda < 24.0f) {
-        const float L = std::exp(-lambda);
-        float p = 1.0f;
-        uint32_t k = 0u;
-        for (uint32_t iter = 0; iter < 64u; ++iter) {
-            p *= std::max(pcgFloat01(state), 1e-7f);
-            if (p <= L) break;
-            ++k;
-        }
-        return k;
+bool testPoissonThresholdErlang(float lambda, int k, uint32_t& state) {
+    if (lambda <= 0.0f) return false;
+    float negLogProd = 0.0f;
+    for (int i = 0; i < k; ++i) {
+        negLogProd -= std::log(std::max(pcgFloat01(state), 1e-7f));
     }
-    const float val = std::floor(lambda + std::sqrt(lambda) * sampleNormal(state) + 0.5f);
-    return static_cast<uint32_t>(std::max(val, 0.0f));
+    return negLogProd <= lambda;
 }
 
 float evalHdFraction(float logE, float gamma, float logEOffset, float toe, float shoulder) {
@@ -84,45 +77,95 @@ std::array<float, 3> applyDir(const std::array<float, 3>& dRaw, const FilmStockU
     };
 }
 
+float evalMultiStrataHdChannel(
+    float logE,
+    float gamma,
+    float logEOffset,
+    float toe,
+    float shoulder,
+    bool isSlide,
+    const float wStrata[3],
+    const float logShifts[3],
+    float fogProb,
+    float couplerSat,
+    float depthAtten,
+    float packDepthLog10) {
+    float nutting = 0.0f;
+    for (int s = 0; s < 3; ++s) {
+        const float sLogE = logE + logShifts[s] - (depthAtten * static_cast<float>(s) * kLog10E) - packDepthLog10;
+        const float f = evalHdFraction(sLogE, gamma, logEOffset, toe, shoulder);
+        const float resp = isSlide ? ((1.0f - fogProb) * (1.0f - f)) : (fogProb + (1.0f - fogProb) * f);
+        nutting += wStrata[s] * resp;
+    }
+    const float satNorm = 1.0f / std::max(1.0f - std::exp(-kLog10E * couplerSat), 1e-4f);
+    return (1.0f - std::exp(-kLog10E * couplerSat * nutting)) * satNorm;
+}
+
 std::array<float, 3> evalHybridDensity(float exposure, const FilmStockUBO& ubo) {
     const bool isMono = ubo.stockMeta[1] > 0.5f;
     const bool isSlide = ubo.stockMeta[2] > 0.5f;
     const float logE = std::log10(std::max(exposure, 1e-6f));
 
+    float wStrata[3] = {
+        std::max(ubo.mcStrataWeights[0], 0.05f),
+        std::max(ubo.mcStrataWeights[1], 0.05f),
+        std::max(ubo.mcStrataWeights[2], 0.05f)
+    };
+    const float wSum = wStrata[0] + wStrata[1] + wStrata[2];
+    for (int s = 0; s < 3; ++s) wStrata[s] /= wSum;
+
+    const float fogProb = std::clamp(ubo.mcStrataWeights[3], 0.0f, 0.15f);
+    const float logShifts[3] = {ubo.mcStrataLogSpeed[0], ubo.mcStrataLogSpeed[1], ubo.mcStrataLogSpeed[2]};
+    const float couplerSat = std::max(ubo.mcStrataRadius[3], 0.5f);
+    const float depthAtten = std::max(ubo.dirSpatialParams[3], 0.0f);
+
     std::array<float, 3> dRaw{};
     if (isMono) {
-        const float f = evalHdFraction(logE, ubo.hdGamma[0], ubo.hdLogEOffset[0], ubo.hdToe[0], ubo.hdShoulder[0]);
-        const float d = ubo.hdDMin[0] + (ubo.hdDMax[0] - ubo.hdDMin[0]) * (isSlide ? (1.0f - f) : f);
+        const float dFrac = evalMultiStrataHdChannel(
+            logE, ubo.hdGamma[0], ubo.hdLogEOffset[0], ubo.hdToe[0], ubo.hdShoulder[0],
+            isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 0.0f);
+        const float d = ubo.hdDMin[0] + (ubo.hdDMax[0] - ubo.hdDMin[0]) * dFrac;
         dRaw = {d, d, d};
     } else {
+        const float packStep = depthAtten * 0.35f * kLog10E;
         for (int c = 0; c < 3; ++c) {
-            const float f = evalHdFraction(logE, ubo.hdGamma[c], ubo.hdLogEOffset[c], ubo.hdToe[c], ubo.hdShoulder[c]);
-            const float resp = isSlide ? (1.0f - f) : f;
-            dRaw[c] = ubo.hdDMin[c] + (ubo.hdDMax[c] - ubo.hdDMin[c]) * resp;
+            const float packDepthLog10 = static_cast<float>(2 - c) * packStep;
+            const float dFrac = evalMultiStrataHdChannel(
+                logE, ubo.hdGamma[c], ubo.hdLogEOffset[c], ubo.hdToe[c], ubo.hdShoulder[c],
+                isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, packDepthLog10);
+            dRaw[c] = ubo.hdDMin[c] + (ubo.hdDMax[c] - ubo.hdDMin[c]) * dFrac;
         }
     }
     return applyDir(dRaw, ubo);
 }
 
-bool testPoissonThresholdErlang(float lambda, int k, uint32_t& state) {
-    if (lambda <= 0.0f) return false;
-    float negLogProd = 0.0f;
-    for (int i = 0; i < k; ++i) {
-        negLogProd -= std::log(std::max(pcgFloat01(state), 1e-7f));
-    }
-    return negLogProd <= lambda;
-}
-
-// Mirrors Pass 3B (emulsion_montecarlo.comp) weight-normalized 3x3 overlapping dye-cloud simulation
+// Mirrors Pass 3B (emulsion_montecarlo.comp) 3-stratum Nutting/Beer-Lambert + Erlang-4 + fog + r^p simulation
 std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo, uint32_t patchSize, uint32_t seed) {
     const bool isMono = ubo.stockMeta[1] > 0.5f;
     const bool isSlide = ubo.stockMeta[2] > 0.5f;
-    const int crystalsPerCell = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[0])), 4, 96);
-    const float logRMean = ubo.mcCrystalParams[1];
-    const float logRSigma = ubo.mcCrystalParams[2];
+    const int totalCrystals = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[0])), 12, 192);
+    const float sigmaR = ubo.mcCrystalParams[2];
     const int latentK = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[3])), 1, 8);
     const float dyeCloudScale = std::max(ubo.mcSensitivity[3], 0.5f);
+    const float fogProb = std::clamp(ubo.mcStrataWeights[3], 0.0f, 0.15f);
+    const float volExp = std::clamp(ubo.mcStrataLogSpeed[3], 1.5f, 3.5f);
+    const float couplerSat = std::max(ubo.mcStrataRadius[3], 0.5f);
+    const float depthAtten = std::max(ubo.dirSpatialParams[3], 0.0f);
 
+    float wStrata[3] = {
+        std::max(ubo.mcStrataWeights[0], 0.05f),
+        std::max(ubo.mcStrataWeights[1], 0.05f),
+        std::max(ubo.mcStrataWeights[2], 0.05f)
+    };
+    const float wSum = wStrata[0] + wStrata[1] + wStrata[2];
+    for (int s = 0; s < 3; ++s) wStrata[s] /= wSum;
+
+    const int nFast = std::max(4, static_cast<int>(std::round(totalCrystals * wStrata[0])));
+    const int nMed  = std::max(4, static_cast<int>(std::round(totalCrystals * wStrata[1])));
+    const int nSlow = std::max(4, totalCrystals - nFast - nMed);
+    const int strataCounts[3] = {nFast, nMed, nSlow};
+
+    const float satNorm = 1.0f / std::max(1.0f - std::exp(-kLog10E * couplerSat), 1e-4f);
     const uint32_t layerCount = isMono ? 1u : 3u;
     std::array<double, 3> sumD{0.0, 0.0, 0.0};
     const double invPix = 1.0 / static_cast<double>(patchSize * patchSize);
@@ -134,64 +177,85 @@ std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo
             const int baseCx = static_cast<int>(std::floor(vx));
             const int baseCy = static_cast<int>(std::floor(vy));
 
-            std::array<float, 3> dyeFrac{0.f, 0.f, 0.f};
+            std::array<float, 3> dRaw{0.f, 0.f, 0.f};
             for (uint32_t layer = 0; layer < layerCount; ++layer) {
-                const float sensitivity = ubo.mcSensitivity[layer];
-                float devWeight = 0.0f;
-                float totalWeight = 0.0f;
+                const float baseSens = ubo.mcSensitivity[layer];
+                const float packDepthFactor = isMono
+                    ? 1.0f
+                    : std::exp(-depthAtten * 0.35f * static_cast<float>(2u - layer));
 
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int cx = baseCx + dx;
-                        const int cy = baseCy + dy;
-                        for (int cIdx = 0; cIdx < crystalsPerCell; ++cIdx) {
-                            uint32_t rng = pcgSeed5(
-                                static_cast<uint32_t>(cx),
-                                static_cast<uint32_t>(cy),
-                                layer,
-                                static_cast<uint32_t>(cIdx),
-                                seed);
+                float nuttingSum = 0.0f;
+                for (int s = 0; s < 3; ++s) {
+                    const int nS = strataCounts[s];
+                    const float wS = wStrata[s];
+                    const float muS = ubo.mcStrataRadius[s];
+                    const float logSpeedShift = ubo.mcStrataLogSpeed[s];
 
-                            const float ux = pcgFloat01(rng);
-                            const float uy = pcgFloat01(rng);
-                            const float rx = static_cast<float>(cx) + ux;
-                            const float ry = static_cast<float>(cy) + uy;
+                    const float stratumDepthAtten = std::exp(-depthAtten * static_cast<float>(s)) * packDepthFactor;
+                    const float etaS = baseSens * std::pow(10.0f, logSpeedShift) * stratumDepthAtten * std::exp(-volExp * muS);
+                    const float invMeanG = std::exp(-(volExp * muS + 0.5f * volExp * volExp * sigmaR * sigmaR));
 
-                            const float radius = std::exp(logRMean + logRSigma * sampleNormal(rng));
-                            const float sigma = std::clamp(radius * dyeCloudScale, 0.28f, 0.48f);
-                            const float sigma2 = sigma * sigma;
+                    float stratumAccum = 0.0f;
+                    const uint32_t layerStratumKey = layer * 4u + static_cast<uint32_t>(s);
 
-                            const float ddx = vx - rx;
-                            const float ddy = vy - ry;
-                            const float dist2 = ddx * ddx + ddy * ddy;
-                            if (dist2 > 9.0f * sigma2) {
-                                continue;
-                            }
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int cx = baseCx + dx;
+                            const int cy = baseCy + dy;
+                            for (int cIdx = 0; cIdx < nS; ++cIdx) {
+                                uint32_t rng = pcgSeed5(
+                                    static_cast<uint32_t>(cx),
+                                    static_cast<uint32_t>(cy),
+                                    layerStratumKey,
+                                    static_cast<uint32_t>(cIdx),
+                                    seed);
 
-                            const float captureArea = radius * radius;
-                            const float w = captureArea * std::exp(-0.5f * dist2 / sigma2);
-                            totalWeight += w;
+                                const float ux = pcgFloat01(rng);
+                                const float uy = pcgFloat01(rng);
+                                const float rx = static_cast<float>(cx) + ux;
+                                const float ry = static_cast<float>(cy) + uy;
 
-                            const float lambda = exposure * sensitivity * captureArea;
-                            const bool exposed = testPoissonThresholdErlang(lambda, latentK, rng);
-                            const bool formsDye = isSlide ? (!exposed) : exposed;
-                            if (formsDye) {
-                                devWeight += w;
+                                const float radius = std::exp(muS + sigmaR * sampleNormal(rng));
+                                const float sigma = std::clamp(radius * dyeCloudScale, 0.28f, 0.48f);
+                                const float sigma2 = sigma * sigma;
+
+                                const float ddx = vx - rx;
+                                const float ddy = vy - ry;
+                                const float dist2 = ddx * ddx + ddy * ddy;
+                                if (dist2 > 9.0f * sigma2) {
+                                    continue;
+                                }
+
+                                const float gVal = (volExp > 2.5f)
+                                    ? (radius * radius * radius)
+                                    : (radius * radius);
+                                const float lambda = exposure * etaS * gVal;
+
+                                const bool exposed = testPoissonThresholdErlang(lambda, latentK, rng);
+                                const bool fogged = (fogProb > 0.0f) && (pcgFloat01(rng) < fogProb);
+                                const bool formsDye = isSlide ? (!exposed && !fogged) : (exposed || fogged);
+
+                                if (formsDye) {
+                                    const float relMass = gVal * invMeanG;
+                                    const float gauss = (kInvTwoPi / sigma2) * std::exp(-0.5f * dist2 / sigma2);
+                                    stratumAccum += relMass * gauss;
+                                }
                             }
                         }
                     }
+
+                    nuttingSum += wS * (stratumAccum / static_cast<float>(nS));
                 }
-                dyeFrac[layer] = devWeight / std::max(totalWeight, 1e-5f);
+
+                const float dOptRaw = kLog10E * couplerSat * nuttingSum;
+                const float dEffFrac = (1.0f - std::exp(-dOptRaw)) * satNorm;
+                dRaw[layer] = ubo.hdDMin[layer] + ubo.mcLayerDMax[layer] * dEffFrac;
             }
             if (isMono) {
-                dyeFrac[1] = dyeFrac[0];
-                dyeFrac[2] = dyeFrac[0];
+                dRaw[1] = dRaw[0];
+                dRaw[2] = dRaw[0];
             }
 
-            std::array<float, 3> dRaw{};
-            for (int c = 0; c < 3; ++c) {
-                dRaw[c] = ubo.hdDMin[c] + ubo.mcLayerDMax[c] * std::clamp(dyeFrac[c], 0.0f, 1.0f);
-            }
             const auto dFinal = applyDir(dRaw, ubo);
             sumD[0] += dFinal[0];
             sumD[1] += dFinal[1];
@@ -243,7 +307,6 @@ StockCalibrationReport calibrateStockHybridToMc(StockId stock, uint32_t patchSiz
     report.rmseBefore = computeRmse(report.stops, baseUbo);
 
     // Coordinate-descent numerical fit of Pass 3A H&D parameters (gamma, logEOffset, toe, shoulder, dMax)
-    // minimizing density MSE against Pass 3B MC mean across all 16 stops.
     FilmStockUBO best = baseUbo;
     float bestRmse = report.rmseBefore;
     const bool isMono = baseUbo.stockMeta[1] > 0.5f;
@@ -251,7 +314,7 @@ StockCalibrationReport calibrateStockHybridToMc(StockId stock, uint32_t patchSiz
 
     const std::array<float, 4> stepScales{0.12f, 0.04f, 0.012f, 0.004f};
     for (float step : stepScales) {
-        for (int iter = 0; iter < 6; ++iter) {
+        for (int iter = 0; iter < 8; ++iter) {
             bool improved = false;
             for (int c = 0; c < channels; ++c) {
                 auto tryParam = [&](float& param, float delta, float lo, float hi) {
@@ -282,14 +345,14 @@ StockCalibrationReport calibrateStockHybridToMc(StockId stock, uint32_t patchSiz
                     }
                 };
 
-                tryParam(best.hdGamma[c], +step, 0.25f, 2.20f);
-                tryParam(best.hdGamma[c], -step, 0.25f, 2.20f);
+                tryParam(best.hdGamma[c], +step, 0.15f, 2.20f);
+                tryParam(best.hdGamma[c], -step, 0.15f, 2.20f);
                 tryParam(best.hdLogEOffset[c], +step, -2.50f, 1.00f);
                 tryParam(best.hdLogEOffset[c], -step, -2.50f, 1.00f);
-                tryParam(best.hdToe[c], +step * 1.5f, 0.35f, 2.20f);
-                tryParam(best.hdToe[c], -step * 1.5f, 0.35f, 2.20f);
-                tryParam(best.hdShoulder[c], +step * 1.5f, 0.35f, 2.20f);
-                tryParam(best.hdShoulder[c], -step * 1.5f, 0.35f, 2.20f);
+                tryParam(best.hdToe[c], +step * 1.5f, 0.25f, 2.50f);
+                tryParam(best.hdToe[c], -step * 1.5f, 0.25f, 2.50f);
+                tryParam(best.hdShoulder[c], +step * 1.5f, 0.25f, 2.50f);
+                tryParam(best.hdShoulder[c], -step * 1.5f, 0.25f, 2.50f);
                 tryParam(best.hdDMax[c], +step, best.hdDMin[c] + 0.5f, 3.60f);
                 tryParam(best.hdDMax[c], -step, best.hdDMin[c] + 0.5f, 3.60f);
             }

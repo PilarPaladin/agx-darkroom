@@ -43,8 +43,9 @@ TileRunResult TileScheduler::executeMonteCarloTiles(
         static_cast<bool>(onTile) &&
         ctx.outputPipeline != VK_NULL_HANDLE &&
         ctx.rgbaOutMapped != nullptr;
-    const bool previewIsFinalTarget =
-        runTilePreview && (params.outputTarget == OutputTarget::DISPLAY_RGBA8);
+    // Always run full-frame Pass 3C spatial DIR + Pass 4 after all tiles complete so
+    // Mackie lines and chemical spread have zero tile-boundary seams.
+    const bool previewIsFinalTarget = false;
 
     std::vector<uint8_t> tileRgbaScratch;
     if (runTilePreview) {
@@ -185,6 +186,7 @@ TileRunResult TileScheduler::executeMonteCarloTiles(
                     outPc.enlargerC = params.enlargerC;
                     outPc.enlargerM = params.enlargerM;
                     outPc.enlargerY = params.enlargerY;
+                    outPc.applyInlineDir = 1u;
 
                     ctx.vk->vkCmdPushConstants(
                         ctx.cmdBuf, ctx.outputPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,

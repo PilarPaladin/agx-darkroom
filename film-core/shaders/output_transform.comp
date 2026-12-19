@@ -46,6 +46,7 @@ layout(push_constant) uniform OutputPC {
     float enlargerC;
     float enlargerM;
     float enlargerY;
+    uint  applyInlineDir; // 1 = apply point-wise DIR during streaming MC tile preview; 0 = Pass 3C already applied
 } pc;
 
 // Shared workgroup tile cache for race-free 4:2:0 P010 Y packing and 2x2 chroma averaging
@@ -73,6 +74,9 @@ vec3 computeDisplayRgb(ivec2 px) {
     } else if (pc.xrayStage == 3u) {
         // X-Ray Stage 3: Emulsion Optical Density (visualizes physical negative / slide strip)
         vec3 dens = imageLoad(uPass3Out, px).rgb;
+        if (pc.applyInlineDir != 0u) {
+            dens = applyDirCoupling(dens, stock);
+        }
         vec3 dSpan = max(stock.hdDMax.rgb - stock.hdDMin.rgb, vec3(0.1));
         vec3 normD = clamp((dens - stock.hdDMin.rgb) / dSpan, vec3(0.0), vec3(1.2));
         bool isSlide = stock.stockMeta.z > 0.5;
@@ -87,6 +91,9 @@ vec3 computeDisplayRgb(ivec2 px) {
     } else {
         // FINAL: Print / Scanner transform from Pass 3 Emulsion Density -> Linear ACEScg -> Display
         vec3 density = imageLoad(uPass3Out, px).rgb;
+        if (pc.applyInlineDir != 0u) {
+            density = applyDirCoupling(density, stock);
+        }
         bool pureAnalog = (pc.wbMode == 1u);
         vec3 cmy = vec3(pc.enlargerC, pc.enlargerM, pc.enlargerY);
         vec3 printAces = evalPrintLinearAcescg(density, stock, pureAnalog, cmy);

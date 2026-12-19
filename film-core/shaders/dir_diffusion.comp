@@ -1,0 +1,93 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_ubo.glsl"
+
+// Pass 3C: Spatial DIR Coupler Chemical Diffusion & Mackie-Line Edge Acutance
+// (Kelly 1960 / Nelson 1971 Chemical Spread Function in swollen gelatin, ~15-25 um radius).
+// Separable 2-stage Gaussian spread run after BOTH Pass 3A (Hybrid) and Pass 3B (Monte Carlo):
+//   - Stage 0 (Horizontal): blurs developed delta density (D_raw - D_min) -> uTempOut
+//   - Stage 1 (Vertical):   completes 2D chemical spread, applies cross-layer DIR matrix
+//                           on spatially diffused density + zero-mean intra-layer Mackie-line
+//                           edge acutance `intraAcutance * (localDelta - blurredDelta)` -> uPass3Out.
+// On flat calibration patches, blurredDelta == localDelta so Mackie term is identically 0
+// and inter-layer DIR reduces identically to applyDirCoupling().
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) readonly uniform image2D uRawDensityIn;
+layout(rgba16f, set = 0, binding = 1) readonly uniform image2D uTempIn;
+layout(rgba16f, set = 0, binding = 2) writeonly uniform image2D uOut;
+
+layout(std140, set = 0, binding = 3) uniform FilmStockBlock {
+    FilmStockData stock;
+};
+
+layout(push_constant) uniform DirDiffusionPC {
+    uint  width;
+    uint  height;
+    uint  passStage;          // 0 = Horizontal chemical spread, 1 = Vertical spread + DIR & Mackie apply
+    float effectiveShortEdge;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= int(pc.width) || coord.y >= int(pc.height)) {
+        return;
+    }
+
+    vec3 dMin = stock.hdDMin.rgb;
+    float sigmaPx = clamp(stock.dirSpatialParams.x * pc.effectiveShortEdge, 0.75, 5.0);
+    int halfTaps = clamp(int(ceil(2.5 * sigmaPx)), 2, 12);
+    float invTwoSigma2 = 0.5 / (sigmaPx * sigmaPx);
+
+    if (pc.passStage == 0u) {
+        vec3 accum = vec3(0.0);
+        float wSum = 0.0;
+        for (int i = -halfTaps; i <= halfTaps; ++i) {
+            int sx = clamp(coord.x + i, 0, int(pc.width) - 1);
+            vec3 dRaw = imageLoad(uRawDensityIn, ivec2(sx, coord.y)).rgb;
+            vec3 delta = max(dRaw - dMin, vec3(0.0));
+            float w = exp(-float(i * i) * invTwoSigma2);
+            accum += delta * w;
+            wSum += w;
+        }
+        imageStore(uOut, coord, vec4(accum / max(wSum, 1e-6), 1.0));
+    } else {
+        vec3 accum = vec3(0.0);
+        float wSum = 0.0;
+        for (int i = -halfTaps; i <= halfTaps; ++i) {
+            int sy = clamp(coord.y + i, 0, int(pc.height) - 1);
+            vec3 hDelta = imageLoad(uTempIn, ivec2(coord.x, sy)).rgb;
+            float w = exp(-float(i * i) * invTwoSigma2);
+            accum += hDelta * w;
+            wSum += w;
+        }
+        vec3 blurredDelta = accum / max(wSum, 1e-6);
+
+        vec3 dRaw = imageLoad(uRawDensityIn, coord).rgb;
+        vec3 localDelta = max(dRaw - dMin, vec3(0.0));
+
+        // 1. Inter-layer DIR inhibition: off-diagonal inhibitors diffuse laterally through gelatin
+        float interStrength = clamp(stock.dirSpatialParams.z, 0.0, 1.0);
+        vec3 diffusedDelta = mix(localDelta, blurredDelta, interStrength);
+
+        vec3 diagDir = vec3(
+            stock.dirMatrixRow0.x * localDelta.r,
+            stock.dirMatrixRow1.y * localDelta.g,
+            stock.dirMatrixRow2.z * localDelta.b
+        );
+        vec3 offDiagDir = vec3(
+            stock.dirMatrixRow0.y * diffusedDelta.g + stock.dirMatrixRow0.z * diffusedDelta.b,
+            stock.dirMatrixRow1.x * diffusedDelta.r + stock.dirMatrixRow1.z * diffusedDelta.b,
+            stock.dirMatrixRow2.x * diffusedDelta.r + stock.dirMatrixRow2.y * diffusedDelta.g
+        );
+
+        // 2. Intra-layer Mackie-line adjacency edge acutance (zero-mean on uniform patches)
+        float intraAcutance = clamp(stock.dirSpatialParams.y, 0.0, 0.35);
+        vec3 mackieBoost = intraAcutance * (localDelta - blurredDelta);
+
+        vec3 finalDensity = max(dMin, dMin + diagDir + offDiagDir + mackieBoost);
+        imageStore(uOut, coord, vec4(finalDensity, 1.0));
+    }
+}

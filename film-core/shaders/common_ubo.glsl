@@ -1,7 +1,7 @@
 #ifndef AGX_COMMON_UBO_GLSL
 #define AGX_COMMON_UBO_GLSL
 
-// Must match agx::FilmStockUBO byte-for-byte (std140, 21 * 16 = 336 bytes)
+// Must match agx::FilmStockUBO byte-for-byte (std140, 25 * 16 = 400 bytes)
 struct FilmStockData {
     vec4 stockMeta;          // [0] nativeKelvin, [1] isMonochrome, [2] isSlidePositive, [3] baseIso
     vec4 halationParams;     // [0] threshold, [1] strength, [2] radiusFracInner, [3] radiusFracOuter
@@ -24,6 +24,10 @@ struct FilmStockData {
     vec4 dyeMatrixRow1;
     vec4 dyeMatrixRow2;
     vec4 bwSpectralWeights;  // [0..2] panchromatic R,G,B weights, [3] silver warm tint
+    vec4 mcStrataWeights;    // [0] wFast, [1] wMed, [2] wSlow, [3] fogProb
+    vec4 mcStrataLogSpeed;   // [0] log10ShiftFast, [1] log10ShiftMed, [2] log10ShiftSlow, [3] crystalVolumeExp
+    vec4 mcStrataRadius;     // [0] logRFast, [1] logRMed, [2] logRSlow, [3] couplerExhaustion
+    vec4 dirSpatialParams;   // [0] radiusFrac, [1] intraAcutance, [2] interStrength, [3] depthAtten
 };
 
 // -----------------------------------------------------------------------------
@@ -63,30 +67,6 @@ vec2 sampleNormal2(inout uint state) {
     return vec2(r * cos(theta), r * sin(theta));
 }
 
-// Bounded-iteration Poisson sampler (exact Knuth for lambda < 24, normal approx above)
-uint samplePoisson(float lambda, inout uint state) {
-    if (lambda <= 0.0) {
-        return 0u;
-    }
-    if (lambda < 24.0) {
-        float L = exp(-lambda);
-        float p = 1.0;
-        uint k = 0u;
-        // Hard upper loop bound guarantees TDR safety on mobile GPUs
-        for (uint iter = 0u; iter < 64u; ++iter) {
-            p *= max(pcgFloat01(state), 1e-7);
-            if (p <= L) {
-                break;
-            }
-            k += 1u;
-        }
-        return k;
-    }
-    vec2 n = sampleNormal2(state);
-    float val = floor(lambda + sqrt(lambda) * n.x + 0.5);
-    return uint(max(val, 0.0));
-}
-
 // -----------------------------------------------------------------------------
 // Shared Emulsion Physics: H&D Curve & 3x3 DIR Coupler Inhibition
 // -----------------------------------------------------------------------------
@@ -109,28 +89,66 @@ vec3 applyDirCoupling(vec3 densityRaw, FilmStockData stock) {
     return max(dMin, dMin + coupled);
 }
 
+// Analytical 3-stratum Nutting/Beer-Lambert H&D response matching Pass 3B Monte Carlo physics
+float evalMultiStrataHdChannel(
+    float logE,
+    float gamma,
+    float logEOffset,
+    float toe,
+    float shoulder,
+    bool isSlide,
+    vec3 wStrata,
+    vec3 logShifts,
+    float fogProb,
+    float couplerSat,
+    float depthAtten,
+    float packDepthLog10
+) {
+    const float kLog10E = 0.4342944819;
+    float nutting = 0.0;
+    for (int s = 0; s < 3; ++s) {
+        float sLogE = logE + logShifts[s] - (depthAtten * float(s) * kLog10E) - packDepthLog10;
+        float f = evalHdFraction(sLogE, gamma, logEOffset, toe, shoulder);
+        float resp = isSlide ? ((1.0 - fogProb) * (1.0 - f)) : (fogProb + (1.0 - fogProb) * f);
+        nutting += wStrata[s] * resp;
+    }
+    float satNorm = 1.0 / max(1.0 - exp(-kLog10E * couplerSat), 1e-4);
+    return (1.0 - exp(-kLog10E * couplerSat * nutting)) * satNorm;
+}
+
 // Returns pre-DIR analytical dye-forming fraction in [0, 1] for both negative and slide stocks
 vec3 evalHybridRawFraction(vec3 exposureAcescg, FilmStockData stock) {
     bool isMono = stock.stockMeta.y > 0.5;
     bool isSlide = stock.stockMeta.z > 0.5;
     const float invLn10 = 0.4342944819;
 
+    vec3 wStrata = max(stock.mcStrataWeights.xyz, vec3(0.05));
+    wStrata /= (wStrata.x + wStrata.y + wStrata.z);
+    float fogProb = clamp(stock.mcStrataWeights.w, 0.0, 0.15);
+    vec3 logShifts = stock.mcStrataLogSpeed.xyz;
+    float couplerSat = max(stock.mcStrataRadius.w, 0.5);
+    float depthAtten = max(stock.dirSpatialParams.w, 0.0);
+
     if (isMono) {
         float eMono = max(dot(max(exposureAcescg, vec3(0.0)), stock.bwSpectralWeights.rgb), 1e-6);
         float logE = log(eMono) * invLn10;
-        float f = evalHdFraction(logE, stock.hdGamma.x, stock.hdLogEOffset.x, stock.hdToe.x, stock.hdShoulder.x);
-        float resp = isSlide ? (1.0 - f) : f;
-        return vec3(resp);
+        float dFrac = evalMultiStrataHdChannel(
+            logE, stock.hdGamma.x, stock.hdLogEOffset.x, stock.hdToe.x, stock.hdShoulder.x,
+            isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 0.0);
+        return vec3(dFrac);
     }
 
     vec3 eSafe = max(exposureAcescg, vec3(1e-6));
     vec3 logE = log(eSafe) * invLn10;
-    vec3 f = vec3(
-        evalHdFraction(logE.r, stock.hdGamma.r, stock.hdLogEOffset.r, stock.hdToe.r, stock.hdShoulder.r),
-        evalHdFraction(logE.g, stock.hdGamma.g, stock.hdLogEOffset.g, stock.hdToe.g, stock.hdShoulder.g),
-        evalHdFraction(logE.b, stock.hdGamma.b, stock.hdLogEOffset.b, stock.hdToe.b, stock.hdShoulder.b)
+    float packStep = depthAtten * 0.35 * invLn10;
+    return vec3(
+        evalMultiStrataHdChannel(logE.r, stock.hdGamma.r, stock.hdLogEOffset.r, stock.hdToe.r, stock.hdShoulder.r,
+                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 2.0 * packStep),
+        evalMultiStrataHdChannel(logE.g, stock.hdGamma.g, stock.hdLogEOffset.g, stock.hdToe.g, stock.hdShoulder.g,
+                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 1.0 * packStep),
+        evalMultiStrataHdChannel(logE.b, stock.hdGamma.b, stock.hdLogEOffset.b, stock.hdToe.b, stock.hdShoulder.b,
+                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 0.0)
     );
-    return isSlide ? (vec3(1.0) - f) : f;
 }
 
 vec3 evalHybridDensityDeterministic(vec3 exposureAcescg, FilmStockData stock) {

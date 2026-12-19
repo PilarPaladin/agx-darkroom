@@ -8,6 +8,7 @@
 // Embedded SPIR-V bytecode headers generated at CMake build time via glslc
 #include "spv_bake_lut3d.h"
 #include "spv_demosaic.h"
+#include "spv_dir_diffusion.h"
 #include "spv_downsample.h"
 #include "spv_emulsion_hybrid.h"
 #include "spv_emulsion_montecarlo.h"
@@ -41,10 +42,12 @@ struct alignas(16) GpuGainMapDesc {
 };
 static_assert(sizeof(GpuGainMapDesc) == 64, "GpuGainMapDesc size mismatch");
 
-// Must match Pass1ParamsUBO in demosaic.comp (std140, 128 bytes)
+// Must match Pass1ParamsUBO in demosaic.comp (std140, 160 bytes)
 struct alignas(16) Pass1ParamsUboData {
     uint32_t dims[4];          // rawW, rawH, isLinearRaw, cfaPattern
-    uint32_t metaInfo[4];      // gainMapCount, orientation, outW, outH
+    uint32_t metaInfo[4];      // gainMapCount, orientation, outW (activeW), outH (activeH)
+    uint32_t activeOrigin[4];  // activeLeft, activeTop, activeRight, activeBottom
+    float asShotNeutral[4];    // camera AsShotNeutral.rgb, clipThreshold (0.992)
     float blackLevel[4];
     float whiteLevel[4];
     float tempWbGains[4];
@@ -52,7 +55,7 @@ struct alignas(16) Pass1ParamsUboData {
     float camToAcesRow1[4];
     float camToAcesRow2[4];
 };
-static_assert(sizeof(Pass1ParamsUboData) == 128, "Pass1ParamsUboData size mismatch");
+static_assert(sizeof(Pass1ParamsUboData) == 160, "Pass1ParamsUboData size mismatch");
 
 struct DownsamplePushConstants {
     uint32_t fullWidth = 0;
@@ -81,6 +84,13 @@ struct HybridPushConstants {
     float effectiveShortEdge = 1000.0f;
     float userGrainStrength = 1.0f;
     uint32_t seed = 1337u;
+};
+
+struct DirDiffusionPushConstants {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t passStage = 0;
+    float effectiveShortEdge = 1000.0f;
 };
 
 struct BakeLutPushConstants {
@@ -167,10 +177,16 @@ struct FilmPipeline::Impl {
     VkPipeline mcPipe = VK_NULL_HANDLE;
     VkDescriptorSet emulsionDs = VK_NULL_HANDLE;
 
+    VkPipelineLayout dirPl = VK_NULL_HANDLE;
+    VkPipeline dirPipe = VK_NULL_HANDLE;
+    VkDescriptorSet dirHDs = VK_NULL_HANDLE;
+    VkDescriptorSet dirVDs = VK_NULL_HANDLE;
+
     VkDescriptorSetLayout outputDsl = VK_NULL_HANDLE;
     VkPipelineLayout outputPl = VK_NULL_HANDLE;
     VkPipeline outputPipe = VK_NULL_HANDLE;
     VkDescriptorSet outputDs = VK_NULL_HANDLE;
+    VkDescriptorSet outputPreviewDs = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout lutDsl = VK_NULL_HANDLE;
     VkPipelineLayout lutPl = VK_NULL_HANDLE;
@@ -183,9 +199,13 @@ struct FilmPipeline::Impl {
     GpuBuffer lutStockUbo{};
     GpuBuffer lutOutBuf{};
 
-    // Active negative VRAM resources (Pass 1 full-res cache)
+    // Active negative VRAM resources (Pass 1 full-res cache, cropped to ActiveArea)
     bool hasNegative = false;
     DngMetadata activeMeta{};
+    uint32_t activeLeft = 0;
+    uint32_t activeTop = 0;
+    uint32_t activeWidth = 0;
+    uint32_t activeHeight = 0;
     Pass1CacheKey pass1CacheKey{};
     GpuBuffer rawPixelBuf{};
     GpuBuffer gainMapDescBuf{};
@@ -199,6 +219,7 @@ struct FilmPipeline::Impl {
     GpuImage pass1WorkImg{};
     GpuImage pass2TempImg{};
     GpuImage pass2OutImg{};
+    GpuImage pass3RawImg{};
     GpuImage pass3OutImg{};
 
     // Reusable output buffers
@@ -683,10 +704,10 @@ struct FilmPipeline::Impl {
             vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
         }
 
-        // Pass 3A & 3B shared Emulsion descriptor set: in=pass2Out, out=pass3Out, stockUbo
+        // Pass 3A & 3B shared Emulsion descriptor set: in=pass2Out, out=pass3Raw, stockUbo
         {
             VkDescriptorImageInfo inInfo{VK_NULL_HANDLE, pass2OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass3OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkWriteDescriptorSet w[3]{};
             w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, emulsionDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &inInfo, nullptr, nullptr};
             w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, emulsionDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
@@ -694,24 +715,51 @@ struct FilmPipeline::Impl {
             vk.vkUpdateDescriptorSets(device, 3, w, 0, nullptr);
         }
 
-        // Pass 4 Output descriptor set
+        // Pass 3C Spatial DIR H: raw=pass3Raw, tempIn=pass3Raw (unused), out=pass2Temp (reused scratch)
         {
+            VkDescriptorImageInfo rawInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass2TempImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w[4]{};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawInfo, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawInfo, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
+            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+        }
+
+        // Pass 3C Spatial DIR V: raw=pass3Raw, tempIn=pass2Temp, out=pass3Out
+        {
+            VkDescriptorImageInfo rawInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo tmpInfo{VK_NULL_HANDLE, pass2TempImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass3OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w[4]{};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawInfo, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &tmpInfo, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
+            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+        }
+
+        // Pass 4 Output descriptor sets: final (reads pass3Out) and streaming MC preview (reads pass3Raw)
+        auto bindOutputDs = [&](VkDescriptorSet ds, VkImageView p3View) {
             VkDescriptorImageInfo p1Info{VK_NULL_HANDLE, pass1WorkImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo p2Info{VK_NULL_HANDLE, pass2OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo p3Info{VK_NULL_HANDLE, pass3OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo p3Info{VK_NULL_HANDLE, p3View, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorBufferInfo rgbaInfo{rgbaOutBuf.buffer, 0, VK_WHOLE_SIZE};
             VkDescriptorBufferInfo yInfo{p010YOutBuf.buffer, 0, VK_WHOLE_SIZE};
             VkDescriptorBufferInfo uvInfo{p010UVOutBuf.buffer, 0, VK_WHOLE_SIZE};
             VkWriteDescriptorSet w[7]{};
-            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p1Info, nullptr, nullptr};
-            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p2Info, nullptr, nullptr};
-            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p3Info, nullptr, nullptr};
-            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
-            w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rgbaInfo, nullptr};
-            w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &yInfo, nullptr};
-            w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &uvInfo, nullptr};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p1Info, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p2Info, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p3Info, nullptr, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
+            w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rgbaInfo, nullptr};
+            w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &yInfo, nullptr};
+            w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &uvInfo, nullptr};
             vk.vkUpdateDescriptorSets(device, 7, w, 0, nullptr);
-        }
+        };
+        bindOutputDs(outputDs, pass3OutImg.view);
+        bindOutputDs(outputPreviewDs, pass3RawImg.view);
     }
 
     bool ensureWorkingResources(uint32_t reqW, uint32_t reqH, bool needP010, std::string* err) {
@@ -729,11 +777,13 @@ struct FilmPipeline::Impl {
             if (!createStorageImageRgba16f(reqW, reqH, pass1WorkImg, err) ||
                 !createStorageImageRgba16f(reqW, reqH, pass2TempImg, err) ||
                 !createStorageImageRgba16f(reqW, reqH, pass2OutImg, err) ||
+                !createStorageImageRgba16f(reqW, reqH, pass3RawImg, err) ||
                 !createStorageImageRgba16f(reqW, reqH, pass3OutImg, err)) {
                 return false;
             }
             if (!transitionImagesToGeneral(
-                    {pass1WorkImg.image, pass2TempImg.image, pass2OutImg.image, pass3OutImg.image}, err)) {
+                    {pass1WorkImg.image, pass2TempImg.image, pass2OutImg.image,
+                     pass3RawImg.image, pass3OutImg.image}, err)) {
                 return false;
             }
             workWidth = reqW;
@@ -788,8 +838,18 @@ struct FilmPipeline::Impl {
         ubo.metaInfo[0] = gainMapCount;
         // Preserve raw sensor coordinates so EXIF / HEIC irot orientation applies cleanly once
         ubo.metaInfo[1] = 1u;
-        ubo.metaInfo[2] = activeMeta.width;
-        ubo.metaInfo[3] = activeMeta.height;
+        ubo.metaInfo[2] = activeWidth;
+        ubo.metaInfo[3] = activeHeight;
+        ubo.activeOrigin[0] = activeLeft;
+        ubo.activeOrigin[1] = activeTop;
+        ubo.activeOrigin[2] = activeLeft + activeWidth;
+        ubo.activeOrigin[3] = activeTop + activeHeight;
+
+        const float normG = (activeMeta.asShotNeutral[1] > 1e-4f) ? activeMeta.asShotNeutral[1] : 1.0f;
+        ubo.asShotNeutral[0] = (activeMeta.asShotNeutral[0] > 1e-4f ? activeMeta.asShotNeutral[0] : normG) / normG;
+        ubo.asShotNeutral[1] = 1.0f;
+        ubo.asShotNeutral[2] = (activeMeta.asShotNeutral[2] > 1e-4f ? activeMeta.asShotNeutral[2] : normG) / normG;
+        ubo.asShotNeutral[3] = 0.992f;
 
         for (int i = 0; i < 4; ++i) {
             ubo.blackLevel[i] = activeMeta.blackLevel[i];
@@ -818,8 +878,8 @@ struct FilmPipeline::Impl {
         std::memcpy(pass1Ubo.mapped, &ubo, sizeof(ubo));
         flushBuffer(pass1Ubo);
 
-        const uint32_t gx = divCeil(activeMeta.width, 16u);
-        const uint32_t gy = divCeil(activeMeta.height, 16u);
+        const uint32_t gx = divCeil(activeWidth, 16u);
+        const uint32_t gy = divCeil(activeHeight, 16u);
 
         const bool ok = submitTimedCommands(
             priority,
@@ -873,6 +933,7 @@ struct FilmPipeline::Impl {
         destroyImage(pass1WorkImg);
         destroyImage(pass2TempImg);
         destroyImage(pass2OutImg);
+        destroyImage(pass3RawImg);
         destroyImage(pass3OutImg);
 
         destroyBuffer(rawPixelBuf);
@@ -900,6 +961,7 @@ struct FilmPipeline::Impl {
             destroyPipe(halationPipe, halationPl);
             destroyPipe(hybridPipe, hybridPl);
             destroyPipe(mcPipe, mcPl);
+            destroyPipe(dirPipe, dirPl);
             destroyPipe(outputPipe, outputPl);
             destroyPipe(lutPipe, lutPl);
 
@@ -1130,15 +1192,15 @@ bool FilmPipeline::initialize(std::string* err) {
         }
     }
 
-    // Descriptor Pool (ample for all 7 sets)
+    // Descriptor Pool (ample for all 10 sets including Pass 3C DIR + streaming preview)
     VkDescriptorPoolSize poolSizes[3]{};
-    poolSizes[0] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16};
-    poolSizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 24};
-    poolSizes[2] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 12};
+    poolSizes[0] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24};
+    poolSizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 40};
+    poolSizes[2] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 20};
 
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 16;
+    dpci.maxSets = 24;
     dpci.poolSizeCount = 3;
     dpci.pPoolSizes = poolSizes;
     if (impl_->vk.vkCreateDescriptorPool(impl_->device, &dpci, nullptr, &impl_->descPool) != VK_SUCCESS) {
@@ -1191,7 +1253,7 @@ bool FilmPipeline::initialize(std::string* err) {
         return false;
     }
 
-    // Create all 7 Vulkan Compute Pipelines from embedded SPIR-V
+    // Create all 8 Vulkan Compute Pipelines from embedded SPIR-V
     if (!impl_->createComputePipeline(spv::kSpv_demosaic, spv::kSpv_demosaic_size,
                                       impl_->demosaicDsl, 0, impl_->demosaicPl, impl_->demosaicPipe, err) ||
         !impl_->createComputePipeline(spv::kSpv_downsample, spv::kSpv_downsample_size,
@@ -1202,6 +1264,8 @@ bool FilmPipeline::initialize(std::string* err) {
                                       impl_->emulsionDsl, sizeof(HybridPushConstants), impl_->hybridPl, impl_->hybridPipe, err) ||
         !impl_->createComputePipeline(spv::kSpv_emulsion_montecarlo, spv::kSpv_emulsion_montecarlo_size,
                                       impl_->emulsionDsl, sizeof(vk::MonteCarloPushConstants), impl_->mcPl, impl_->mcPipe, err) ||
+        !impl_->createComputePipeline(spv::kSpv_dir_diffusion, spv::kSpv_dir_diffusion_size,
+                                      impl_->halationDsl, sizeof(DirDiffusionPushConstants), impl_->dirPl, impl_->dirPipe, err) ||
         !impl_->createComputePipeline(spv::kSpv_output_transform, spv::kSpv_output_transform_size,
                                       impl_->outputDsl, sizeof(vk::OutputPushConstants), impl_->outputPl, impl_->outputPipe, err) ||
         !impl_->createComputePipeline(spv::kSpv_bake_lut3d, spv::kSpv_bake_lut3d_size,
@@ -1216,7 +1280,10 @@ bool FilmPipeline::initialize(std::string* err) {
     impl_->halationHDs = impl_->allocDescSet(impl_->halationDsl);
     impl_->halationVDs = impl_->allocDescSet(impl_->halationDsl);
     impl_->emulsionDs = impl_->allocDescSet(impl_->emulsionDsl);
+    impl_->dirHDs = impl_->allocDescSet(impl_->halationDsl);
+    impl_->dirVDs = impl_->allocDescSet(impl_->halationDsl);
     impl_->outputDs = impl_->allocDescSet(impl_->outputDsl);
+    impl_->outputPreviewDs = impl_->allocDescSet(impl_->outputDsl);
     impl_->lutDs = impl_->allocDescSet(impl_->lutDsl);
 
     // Persistent UBOs & 33x33x33 LUT output buffer
@@ -1321,8 +1388,23 @@ bool FilmPipeline::loadNegative(const RawImage& raw, std::string* err) {
         impl_->flushBuffer(impl_->gainMapDataBuf);
     }
 
-    // Create full-resolution RGBA16F Pass 1 VRAM cache image
-    if (!impl_->createStorageImageRgba16f(raw.meta.width, raw.meta.height, impl_->pass1FullImg, err)) {
+    // Determine validated ActiveArea crop per DNG spec (tag 50829)
+    uint32_t actLeft = raw.meta.activeLeft;
+    uint32_t actTop = raw.meta.activeTop;
+    uint32_t actRight = raw.meta.activeRight;
+    uint32_t actBottom = raw.meta.activeBottom;
+    if (actRight <= actLeft || actBottom <= actTop ||
+        actRight > raw.meta.width || actBottom > raw.meta.height) {
+        actLeft = 0u;
+        actTop = 0u;
+        actRight = raw.meta.width;
+        actBottom = raw.meta.height;
+    }
+    const uint32_t actW = actRight - actLeft;
+    const uint32_t actH = actBottom - actTop;
+
+    // Create full-resolution RGBA16F Pass 1 VRAM cache image sized to ActiveArea
+    if (!impl_->createStorageImageRgba16f(actW, actH, impl_->pass1FullImg, err)) {
         return false;
     }
     if (!impl_->transitionImagesToGeneral({impl_->pass1FullImg.image}, err)) {
@@ -1330,6 +1412,10 @@ bool FilmPipeline::loadNegative(const RawImage& raw, std::string* err) {
     }
 
     impl_->activeMeta = raw.meta;
+    impl_->activeLeft = actLeft;
+    impl_->activeTop = actTop;
+    impl_->activeWidth = actW;
+    impl_->activeHeight = actH;
     impl_->hasNegative = true;
     impl_->pass1CacheKey = Pass1CacheKey{};
     impl_->updateDemosaicDescriptorSet();
@@ -1387,8 +1473,8 @@ FrameOutput FilmPipeline::render(
     };
     const auto totalStart = std::chrono::steady_clock::now();
 
-    const uint32_t fullW = impl_->activeMeta.width;
-    const uint32_t fullH = impl_->activeMeta.height;
+    const uint32_t fullW = impl_->activeWidth > 0 ? impl_->activeWidth : impl_->activeMeta.width;
+    const uint32_t fullH = impl_->activeHeight > 0 ? impl_->activeHeight : impl_->activeMeta.height;
 
     // Determine working resolution and resolution-independent effectiveShortEdge
     uint32_t reqW = fullW;
@@ -1595,8 +1681,8 @@ FrameOutput FilmPipeline::render(
         tileCtx.mcDescSet = impl_->emulsionDs;
         tileCtx.outputPipeline = impl_->outputPipe;
         tileCtx.outputPipelineLayout = impl_->outputPl;
-        tileCtx.outputDescSet = impl_->outputDs;
-        tileCtx.pass3Image = impl_->pass3OutImg.image;
+        tileCtx.outputDescSet = impl_->outputPreviewDs;
+        tileCtx.pass3Image = impl_->pass3RawImg.image;
         tileCtx.rgbaOutMemory = impl_->rgbaOutBuf.memory;
         tileCtx.rgbaOutMapped = static_cast<const uint8_t*>(impl_->rgbaOutBuf.mapped);
         tileCtx.rgbaOutHostCoherent = impl_->rgbaOutBuf.hostCoherent;
@@ -1645,7 +1731,7 @@ FrameOutput FilmPipeline::render(
                     barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
                     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    barrier.image = impl_->pass3OutImg.image;
+                    barrier.image = impl_->pass3RawImg.image;
                     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                     impl_->vk.vkCmdPipelineBarrier(
                         cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1657,6 +1743,77 @@ FrameOutput FilmPipeline::render(
             return out;
         }
         out.telemetry.tilesCompleted = 1u;
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 3C: Spatial DIR Coupler Chemical Diffusion & Mackie-Line Edge Acutance
+    // (runs seamlessly over the full working frame after BOTH Pass 3A and Pass 3B)
+    // -------------------------------------------------------------------------
+    if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
+        out.telemetry.cancelled = true;
+        return out;
+    }
+
+    {
+        DirDiffusionPushConstants dirHPc{};
+        dirHPc.width = reqW;
+        dirHPc.height = reqH;
+        dirHPc.passStage = 0u;
+        dirHPc.effectiveShortEdge = effectiveShortEdge;
+
+        DirDiffusionPushConstants dirVPc = dirHPc;
+        dirVPc.passStage = 1u;
+
+        float dirMs = 0.0f;
+        if (!impl_->submitTimedCommands(
+                priority,
+                [&](VkCommandBuffer cb) {
+                    const uint32_t gx = divCeil(reqW, 16u);
+                    const uint32_t gy = divCeil(reqH, 16u);
+
+                    // Stage 0: Horizontal chemical spread (pass3Raw -> pass2Temp)
+                    impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dirPipe);
+                    impl_->vk.vkCmdBindDescriptorSets(
+                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dirPl,
+                        0, 1, &impl_->dirHDs, 0, nullptr);
+                    impl_->vk.vkCmdPushConstants(
+                        cb, impl_->dirPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dirHPc), &dirHPc);
+                    impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+
+                    VkImageMemoryBarrier b1{};
+                    b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    b1.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    b1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                    b1.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    b1.image = impl_->pass2TempImg.image;
+                    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    impl_->vk.vkCmdPipelineBarrier(
+                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0, 0, nullptr, 0, nullptr, 1, &b1);
+
+                    // Stage 1: Vertical spread + cross-layer DIR + intra-layer Mackie lines (pass3Out)
+                    impl_->vk.vkCmdBindDescriptorSets(
+                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dirPl,
+                        0, 1, &impl_->dirVDs, 0, nullptr);
+                    impl_->vk.vkCmdPushConstants(
+                        cb, impl_->dirPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dirVPc), &dirVPc);
+                    impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+
+                    VkImageMemoryBarrier b2 = b1;
+                    b2.image = impl_->pass3OutImg.image;
+                    impl_->vk.vkCmdPipelineBarrier(
+                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0, 0, nullptr, 0, nullptr, 1, &b2);
+                },
+                dirMs,
+                &out.error)) {
+            out.telemetry.cancelled = isCancelledOrYielded();
+            return out;
+        }
+        out.telemetry.pass3Ms += dirMs;
     }
 
     // -------------------------------------------------------------------------
@@ -1683,6 +1840,7 @@ FrameOutput FilmPipeline::render(
         outPc.enlargerC = params.enlargerC;
         outPc.enlargerM = params.enlargerM;
         outPc.enlargerY = params.enlargerY;
+        outPc.applyInlineDir = 0u;
 
         float pass4Ms = 0.0f;
         if (!impl_->submitTimedCommands(

@@ -39,6 +39,7 @@ set(AGX_SHADER_NAMES
     halation
     emulsion_hybrid
     emulsion_montecarlo
+    dir_diffusion
     output_transform
     bake_lut3d
 )
